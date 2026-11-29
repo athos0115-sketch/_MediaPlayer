@@ -1,0 +1,11 @@
+dist/
+build/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.vscode/
+.env
+settings.json
+*.bak
+*.tmp
