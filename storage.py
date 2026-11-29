@@ -6,10 +6,11 @@ import os
 import shutil
 import struct
 import sys
+import tempfile
 import wave
 
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QRect, QSize, Qt
-from PyQt6.QtGui import QIcon, QImageReader, QPixmap
+from PyQt6.QtGui import QIcon, QImage, QImageReader, QPixmap
 
 if sys.platform == "win32":
     import ctypes
@@ -65,15 +66,58 @@ def get_base_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _is_dir_writable(dir_path: str) -> bool:
+    """대상 디렉터리에 임시 파일을 생성·삭제할 수 있는지 쓰기 권한을 확인한다."""
+    if not dir_path or not os.path.isdir(dir_path):
+        return False
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dir_path,
+            prefix=".write_check_",
+            delete=True,
+        ):
+            pass
+        return True
+    except OSError:
+        return False
+
+
 def get_data_root_dir() -> str:
-    """PyInstaller dist 하위 실행 시 상위 프로젝트 루트 폴더를 데이터 저장소로 반환."""
+    """PyInstaller dist 하위 실행 시 상위 프로젝트 루트를 반환하고, 읽기 전용이면 LOCALAPPDATA로 폴백."""
     base = get_base_dir()
+    candidate = base
     parent1 = os.path.dirname(base)
     if os.path.basename(parent1).lower() in ("dist", "dist_v2", "dist_new"):
         project_root = os.path.dirname(parent1)
         if os.path.isdir(project_root):
-            return project_root
-    return base
+            candidate = project_root
+
+    if _is_dir_writable(candidate):
+        return candidate
+
+    fallback_base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    fallback_dir = os.path.join(fallback_base, "MediaPlayer")
+    try:
+        os.makedirs(fallback_dir, exist_ok=True)
+    except OSError:
+        pass
+    return fallback_dir
+
+
+def resolve_asset_path(filename: str) -> str:
+    """data_root, base_dir, PyInstaller _MEIPASS의 assets 폴더에서 에셋 경로를 탐색한다."""
+    candidates = [
+        os.path.join(get_data_root_dir(), "assets", filename),
+        os.path.join(get_base_dir(), "assets", filename),
+    ]
+    if hasattr(sys, "_MEIPASS"):
+        candidates.append(os.path.join(sys._MEIPASS, "assets", filename))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return os.path.join(get_data_root_dir(), "assets", filename)
 
 
 def convert_png_to_ico_pure_qt(png_path: str, ico_path: str) -> bool:
@@ -82,14 +126,17 @@ def convert_png_to_ico_pure_qt(png_path: str, ico_path: str) -> bool:
     if pix.isNull():
         return False
 
+    src_image = pix.toImage().convertToFormat(QImage.Format.Format_ARGB32)
     sizes = [16, 24, 32, 48, 64, 128, 256]
     png_payloads = []
     for sz in sizes:
-        scaled = pix.scaled(
+        scaled = src_image.scaled(
             QSize(sz, sz),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
+        if scaled.format() != QImage.Format.Format_ARGB32:
+            scaled = scaled.convertToFormat(QImage.Format.Format_ARGB32)
         ba = QByteArray()
         buf = QBuffer(ba)
         buf.open(QIODevice.OpenModeFlag.WriteOnly)
@@ -103,7 +150,9 @@ def convert_png_to_ico_pure_qt(png_path: str, ico_path: str) -> bool:
         return False
 
     try:
-        os.makedirs(os.path.dirname(ico_path), exist_ok=True)
+        ico_dir = os.path.dirname(ico_path)
+        if ico_dir:
+            os.makedirs(ico_dir, exist_ok=True)
         header = struct.pack("<HHH", 0, 1, len(png_payloads))
         offset = 6 + 16 * len(png_payloads)
         dir_entries = []
@@ -183,7 +232,15 @@ def build_multi_size_qicon(icon_path: str) -> QIcon:
     if not icon_path or not os.path.isfile(icon_path):
         return QIcon()
     icon = QIcon(icon_path)
-    pix = QPixmap(icon_path)
+    pix_source = icon_path
+    if icon_path.lower().endswith(".ico"):
+        stem, _ = os.path.splitext(icon_path)
+        sibling_png = f"{stem}.png"
+        if os.path.isfile(sibling_png):
+            pix_source = sibling_png
+    pix = QPixmap(pix_source)
+    if pix.isNull() and pix_source != icon_path:
+        pix = QPixmap(icon_path)
     if not pix.isNull():
         for sz in (16, 24, 32, 48, 64, 128, 256):
             scaled = pix.scaled(

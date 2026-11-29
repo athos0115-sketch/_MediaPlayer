@@ -15,7 +15,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication
 
 from player_window import LocalMediaPlayer
@@ -49,14 +49,20 @@ __all__ = [
 
 
 if __name__ == "__main__":
+    QApplication.setHighDpiScaleFactorRoundingPolicy(
+        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+    )
     app = QApplication(sys.argv)
     apply_dpi_and_fonts(app)
     app.setStyleSheet(build_qss())
 
+    known_flags = {"--test-mode"}
     is_test_mode = "--test-mode" in sys.argv
     cli_paths = [
-        arg for arg in sys.argv[1:]
-        if not arg.startswith("-") and os.path.exists(arg.strip('"').strip("'"))
+        cleaned
+        for arg in sys.argv[1:]
+        if arg not in known_flags
+        and os.path.exists(cleaned := arg.strip('"').strip("'"))
     ]
 
     player = LocalMediaPlayer(initial_paths=cli_paths)

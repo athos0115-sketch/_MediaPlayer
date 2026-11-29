@@ -17,8 +17,9 @@ from PyQt6.QtWidgets import (
 
 from storage import compute_magnetic_snap
 from theme import (
-    RIM_CLAMP_MAX, RIM_CLAMP_MIN, float_token, paint_ember_core_dot,
-    paint_warm_rim_light, px_int, qcolor, repolish, snap_border_rect
+    MOTION_ENABLED, RIM_CLAMP_MAX, RIM_CLAMP_MIN, float_token, ms_int,
+    paint_ember_core_dot, paint_warm_rim_light, px_int, qcolor, repolish,
+    snap_border_rect
 )
 
 
@@ -95,6 +96,7 @@ class DetachablePanel(QWidget):
         self._resize_start_dock_width = default_dock_width
 
         self.setObjectName("panelContainer")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMouseTracking(True)
         self.setFixedWidth(self.dock_width)
 
@@ -104,6 +106,7 @@ class DetachablePanel(QWidget):
 
         self.header = QWidget(self)
         self.header.setObjectName("panelHeader")
+        self.header.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.header.setFixedHeight(38)
         self.header.setMouseTracking(True)
         self.header.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
@@ -318,6 +321,8 @@ class DetachablePanel(QWidget):
                 if self.mode == "bottom":
                     self.mode = "floating"
                     self._update_mode_buttons_style()
+                    if hasattr(self.player_win, "_schedule_save_settings"):
+                        self.player_win._schedule_save_settings()
                 self._is_dragging = True
                 self._drag_pos = global_pos - self.frameGeometry().topLeft()
                 return True
@@ -456,12 +461,15 @@ class AnimatedGraphicsView(QGraphicsView):
             return QPixmap()
         vw = max(10, self.viewport().width())
         vh = max(10, self.viewport().height())
-        return raw_pixmap.scaled(
-            vw,
-            vh,
+        dpr = max(1.0, float(self.viewport().devicePixelRatioF()))
+        scaled = raw_pixmap.scaled(
+            max(10, int(round(vw * dpr))),
+            max(10, int(round(vh * dpr))),
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
+        scaled.setDevicePixelRatio(dpr)
+        return scaled
 
     def _reset_item_states(self) -> None:
         vw = max(1, self.viewport().width())
@@ -482,8 +490,9 @@ class AnimatedGraphicsView(QGraphicsView):
             return
         vw = max(1, self.viewport().width())
         vh = max(1, self.viewport().height())
-        pw = pix.width()
-        ph = pix.height()
+        dpr = max(1.0, float(pix.devicePixelRatioF()))
+        pw = pix.width() / dpr
+        ph = pix.height() / dpr
 
         item.setTransformOriginPoint(pw / 2.0, ph / 2.0)
         item.setPos((vw - pw) / 2.0, (vh - ph) / 2.0)
@@ -491,8 +500,10 @@ class AnimatedGraphicsView(QGraphicsView):
     def _render_page_curl_frame(self, front_pix: QPixmap, back_pix: QPixmap, p: float) -> QPixmap:
         vw = max(10, self.viewport().width())
         vh = max(10, self.viewport().height())
+        dpr = max(1.0, float(self.viewport().devicePixelRatioF()))
 
-        canvas = QPixmap(vw, vh)
+        canvas = QPixmap(max(10, int(round(vw * dpr))), max(10, int(round(vh * dpr))))
+        canvas.setDevicePixelRatio(dpr)
         canvas.fill(qcolor("--bg-inset"))
 
         painter = QPainter(canvas)
@@ -501,16 +512,20 @@ class AnimatedGraphicsView(QGraphicsView):
         )
 
         if back_pix and not back_pix.isNull():
-            bx = (vw - back_pix.width()) / 2.0
-            by = (vh - back_pix.height()) / 2.0
+            b_dpr = max(1.0, float(back_pix.devicePixelRatioF()))
+            bw = back_pix.width() / b_dpr
+            bh = back_pix.height() / b_dpr
+            bx = (vw - bw) / 2.0
+            by = (vh - bh) / 2.0
             painter.drawPixmap(QPointF(bx, by), back_pix)
 
         if not front_pix or front_pix.isNull():
             painter.end()
             return canvas
 
-        fw = float(front_pix.width())
-        fh = float(front_pix.height())
+        f_dpr = max(1.0, float(front_pix.devicePixelRatioF()))
+        fw = front_pix.width() / f_dpr
+        fh = front_pix.height() / f_dpr
         fx = (vw - fw) / 2.0
         fy = (vh - fh) / 2.0
 
@@ -622,7 +637,12 @@ class AnimatedGraphicsView(QGraphicsView):
             else:
                 return False
 
-        if self.current_raw_pixmap is None or self.transition_mode == 1:
+        if (
+            self.current_raw_pixmap is None
+            or self.transition_mode == 1
+            or not MOTION_ENABLED
+            or ms_int("--motion-optic") <= 0
+        ):
             if self.current_raw_pixmap is not None and play_sound_callback:
                 play_sound_callback()
             self.current_raw_pixmap = new_pixmap
@@ -651,18 +671,19 @@ class AnimatedGraphicsView(QGraphicsView):
         self.anim.setStartValue(0.0)
         self.anim.setEndValue(1.0)
 
+        optic_ms = ms_int("--motion-optic")
         if self.transition_mode == 2:
-            self.anim.setDuration(320)
+            self.anim.setDuration(optic_ms)
             self.anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
             self.back_item.setOpacity(1.0)
             self.front_item.setOpacity(1.0)
         elif self.transition_mode == 3:
-            self.anim.setDuration(420)
+            self.anim.setDuration(int(round(optic_ms * 1.3)))
             self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
             self.back_item.setOpacity(0.0)
             self.front_item.setOpacity(1.0)
         elif self.transition_mode == 4:
-            self.anim.setDuration(520)
+            self.anim.setDuration(int(round(optic_ms * 1.6)))
             self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
             self.back_item.setOpacity(0.0)
             self.front_item.setOpacity(1.0)
