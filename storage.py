@@ -51,6 +51,7 @@ DEFAULT_SETTINGS = {
     "transition_mode": 4,
     "image_slideshow_interval": 5000,
     "is_shuffle": False,
+    "repeat_mode": "none",
     "is_repeat_all": False,
     "always_on_top": False,
     "panels": {
@@ -319,7 +320,13 @@ def load_app_settings(file_path: str) -> dict:
     raw = safe_load_json(file_path, {})
     if not isinstance(raw, dict):
         raw = {}
-    return _deep_merge_settings(DEFAULT_SETTINGS, raw)
+    merged = _deep_merge_settings(DEFAULT_SETTINGS, raw)
+    if "repeat_mode" not in raw and bool(raw.get("is_repeat_all", False)):
+        merged["repeat_mode"] = "all"
+    if merged.get("repeat_mode") not in ("none", "all", "one"):
+        merged["repeat_mode"] = "none"
+    merged["is_repeat_all"] = merged["repeat_mode"] == "all"
+    return merged
 
 
 def save_app_settings(file_path: str, settings: dict) -> None:
@@ -365,6 +372,85 @@ def compute_magnetic_snap(moving_rect: QRect, target_rects: list, snap_dist: int
                     snapped_y = target_y
 
     return QPoint(snapped_x, snapped_y)
+
+
+def detect_rect_resize_edges(
+    rect: QRect,
+    global_pos: QPoint,
+    margin: int = 8,
+    allow_horizontal: bool = True,
+    allow_vertical: bool = True,
+) -> Qt.Edge:
+    """사각형 경계선 기준으로 마우스 위치의 리사이즈 방향 엣지를 판별한다."""
+    if not rect.adjusted(-2, -2, 2, 2).contains(global_pos):
+        return Qt.Edge(0)
+
+    edges = Qt.Edge(0)
+    if allow_horizontal:
+        if global_pos.x() <= rect.left() + margin:
+            edges |= Qt.Edge.LeftEdge
+        elif global_pos.x() >= rect.right() - margin:
+            edges |= Qt.Edge.RightEdge
+
+    if allow_vertical:
+        if global_pos.y() <= rect.top() + margin:
+            edges |= Qt.Edge.TopEdge
+        elif global_pos.y() >= rect.bottom() - margin:
+            edges |= Qt.Edge.BottomEdge
+
+    return edges
+
+
+def cursor_shape_for_edges(edges: Qt.Edge) -> Qt.CursorShape | None:
+    """리사이즈 엣지 조합에 대응하는 Qt 커서 형태를 반환한다."""
+    if not edges:
+        return None
+    if edges in (
+        Qt.Edge.TopEdge | Qt.Edge.LeftEdge,
+        Qt.Edge.BottomEdge | Qt.Edge.RightEdge,
+    ):
+        return Qt.CursorShape.SizeFDiagCursor
+    if edges in (
+        Qt.Edge.TopEdge | Qt.Edge.RightEdge,
+        Qt.Edge.BottomEdge | Qt.Edge.LeftEdge,
+    ):
+        return Qt.CursorShape.SizeBDiagCursor
+    if edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
+        return Qt.CursorShape.SizeHorCursor
+    if edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
+        return Qt.CursorShape.SizeVerCursor
+    return None
+
+
+def compute_resized_rect(
+    start_geom: QRect,
+    edges: Qt.Edge,
+    delta: QPoint,
+    min_w: int,
+    min_h: int,
+) -> QRect:
+    """시작 지오메트리와 드래그 델타, 최소 크기 제약으로 리사이즈된 사각형을 계산한다."""
+    g = QRect(start_geom)
+
+    if edges & Qt.Edge.LeftEdge:
+        new_left = g.left() + delta.x()
+        if g.right() - new_left >= min_w:
+            g.setLeft(new_left)
+    elif edges & Qt.Edge.RightEdge:
+        new_w = g.width() + delta.x()
+        if new_w >= min_w:
+            g.setWidth(new_w)
+
+    if edges & Qt.Edge.TopEdge:
+        new_top = g.top() + delta.y()
+        if g.bottom() - new_top >= min_h:
+            g.setTop(new_top)
+    elif edges & Qt.Edge.BottomEdge:
+        new_h = g.height() + delta.y()
+        if new_h >= min_h:
+            g.setHeight(new_h)
+
+    return g
 
 
 def ensure_default_transition_sound(sound_path: str) -> None:

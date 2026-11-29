@@ -17,13 +17,55 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from PyQt6.QtCore import QPoint, QRect, QSize, Qt
-from PyQt6.QtGui import QColor, QImage, QPixmap
+from PyQt6.QtGui import QColor, QImage, QImageReader, QPixmap
 from PyQt6.QtWidgets import QApplication
 
 import main as mp
+import playlist_engine
 import storage
 import theme
 import widgets
+import win32_utils
+
+
+def _build_two_frame_gif_bytes() -> bytes:
+    """외부 Pillow 없이 2프레임 2x2 애니메이션 GIF89a 바이너리를 생성한다."""
+    return bytes([
+        # Header: GIF89a
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        # Logical Screen Descriptor: 2x2, GCT=1 (2 colors), bg=0, aspect=0
+        0x02, 0x00, 0x02, 0x00, 0x80, 0x00, 0x00,
+        # Global Color Table (2 colors: dark charcoal, filament orange)
+        0x12, 0x13, 0x16,
+        0xF0, 0x6E, 0x35,
+        # Netscape 2.0 Application Extension (loop forever)
+        0x21, 0xFF, 0x0B,
+        0x4E, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2E, 0x30,
+        0x03, 0x01, 0x00, 0x00, 0x00,
+        # Frame 1 Graphic Control Extension (delay 100ms = 10)
+        0x21, 0xF9, 0x04, 0x04, 0x0A, 0x00, 0x00, 0x00,
+        # Frame 1 Image Descriptor (0,0 2x2)
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+        # LZW min code size=2, data: [clear(4), 0, 0, 0, 0, eoi(5)] -> bits (LSB first):
+        # 100 (3) | 000 (3) | 000 (3) | 000 (3) | 000 (3) | 101 (3) = 18 bits -> 0x04, 0x00, 0x02 (Wait: pack carefully!)
+        # Bits: 100 000 00 | 0 000 000 1 | 01 -> 0b00000100=0x04, 0b10000000=0x80? Let's pack exact LSB bits:
+        # c0=4(100), c1=0(000), c2=0(000), c3=0(000), c4=0(000), c5=5(101)
+        # byte0: bits 0..7 = [0,0,1, 0,0,0, 0,0] -> 0x04
+        # byte1: bits 8..15 = [0, 0,0,0, 0,0,0, 1] -> 0x80
+        # byte2: bits 16..17 = [0,1] -> 0x01
+        0x02, 0x03, 0x04, 0x80, 0x01, 0x00,
+        # Frame 2 Graphic Control Extension (delay 100ms = 10)
+        0x21, 0xF9, 0x04, 0x04, 0x0A, 0x00, 0x00, 0x00,
+        # Frame 2 Image Descriptor (0,0 2x2)
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+        # c0=4(100), c1=1(001), c2=1(001), c3=1(001), c4=1(001), c5=5(101)
+        # byte0: [0,0,1, 1,0,0, 1,0] -> 0x4C
+        # byte1: [0, 1,0,0, 1,0,0, 1] -> 0x92
+        # byte2: [0,1] -> 0x01
+        0x02, 0x03, 0x4C, 0x92, 0x01, 0x00,
+        # Trailer
+        0x3B,
+    ])
 
 
 class TestMediaPlayerStorageAndIsolation(unittest.TestCase):
@@ -87,7 +129,14 @@ class TestMediaPlayerStorageAndIsolation(unittest.TestCase):
 
         hex_re = re.compile(r"#[0-9a-fA-F]{3,8}\b")
         rgba_re = re.compile(r"\brgba?\s*\(", re.IGNORECASE)
-        for fname in ("storage.py", "widgets.py", "player_window.py", "main.py"):
+        for fname in (
+            "storage.py",
+            "widgets.py",
+            "player_window.py",
+            "main.py",
+            "win32_utils.py",
+            "playlist_engine.py",
+        ):
             fpath = os.path.join(PROJECT_ROOT, fname)
             with open(fpath, "r", encoding="utf-8") as f:
                 content = f.read()
@@ -122,6 +171,180 @@ class TestMediaPlayerStorageAndIsolation(unittest.TestCase):
         self.assertTrue(os.path.isfile(resolved))
         self.assertEqual(os.path.basename(resolved), "transition.wav")
 
+    def test_load_app_settings_legacy_repeat_migration_and_resize_helpers(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_path = os.path.join(tmpdir, "settings.json")
+            storage.safe_save_json(s_path, {"is_repeat_all": True})
+            migrated = storage.load_app_settings(s_path)
+            self.assertEqual(migrated["repeat_mode"], "all")
+            self.assertTrue(migrated["is_repeat_all"])
+
+            storage.safe_save_json(s_path, {"repeat_mode": "one", "is_repeat_all": True})
+            one_cfg = storage.load_app_settings(s_path)
+            self.assertEqual(one_cfg["repeat_mode"], "one")
+            self.assertFalse(one_cfg["is_repeat_all"])
+
+            storage.safe_save_json(s_path, {"repeat_mode": "invalid"})
+            bad_cfg = storage.load_app_settings(s_path)
+            self.assertEqual(bad_cfg["repeat_mode"], "none")
+            self.assertFalse(bad_cfg["is_repeat_all"])
+
+        rect = QRect(100, 100, 400, 300)
+        tl_edges = storage.detect_rect_resize_edges(rect, QPoint(102, 102), margin=8)
+        self.assertEqual(tl_edges, Qt.Edge.LeftEdge | Qt.Edge.TopEdge)
+        self.assertEqual(storage.cursor_shape_for_edges(tl_edges), Qt.CursorShape.SizeFDiagCursor)
+        self.assertEqual(
+            storage.cursor_shape_for_edges(Qt.Edge.TopEdge | Qt.Edge.RightEdge),
+            Qt.CursorShape.SizeBDiagCursor,
+        )
+        self.assertEqual(storage.cursor_shape_for_edges(Qt.Edge.LeftEdge), Qt.CursorShape.SizeHorCursor)
+        self.assertEqual(storage.cursor_shape_for_edges(Qt.Edge.TopEdge), Qt.CursorShape.SizeVerCursor)
+        self.assertIsNone(storage.cursor_shape_for_edges(Qt.Edge(0)))
+
+        resized = storage.compute_resized_rect(
+            rect,
+            Qt.Edge.RightEdge | Qt.Edge.BottomEdge,
+            QPoint(-250, -250),
+            min_w=200,
+            min_h=150,
+        )
+        # width=150 < min_w=200 이므로 가로 변경 무시, height=50 < min_h=150 이므로 세로 변경 무시
+        self.assertEqual(resized, rect)
+        grown = storage.compute_resized_rect(
+            rect,
+            Qt.Edge.LeftEdge | Qt.Edge.TopEdge,
+            QPoint(-20, -10),
+            min_w=200,
+            min_h=150,
+        )
+        self.assertEqual(grown, QRect(80, 90, 420, 310))
+
+    def test_playlist_engine_collect_dedup_edit_and_modes(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sub = os.path.join(tmpdir, "sub")
+            os.makedirs(sub, exist_ok=True)
+            f2 = os.path.join(sub, "2.png")
+            f10 = os.path.join(sub, "10.png")
+            f1 = os.path.join(tmpdir, "1.mp3")
+            ignored = os.path.join(tmpdir, "notes.txt")
+            for p in (f1, f2, f10, ignored):
+                with open(p, "wb") as fh:
+                    fh.write(b"x")
+
+            eng = playlist_engine.PlaylistEngine()
+            collected = eng.collect_supported_paths([tmpdir])
+            self.assertEqual(
+                [os.path.basename(p) for p in collected],
+                ["1.mp3", "2.png", "10.png"],
+            )
+
+            # 수동 순서 보존 및 대소문자/정규화 기반 중복 제거 검증
+            added, total, was_empty = eng.append_paths([f10])
+            self.assertEqual((added, total, was_empty), (1, 1, True))
+            added2, total2, was_empty2 = eng.append_paths([f10.upper(), f1, f2])
+            self.assertEqual((added2, total2, was_empty2), (2, 3, False))
+            self.assertEqual([os.path.basename(p) for p in eng.items], ["10.png", "1.mp3", "2.png"])
+
+            # move_item 및 current_index 추적
+            eng.current_index = 0  # "10.png"
+            new_idx = eng.move_item(0, 2)
+            self.assertEqual(new_idx, 2)
+            self.assertEqual(eng.current_index, 2)
+            self.assertEqual([os.path.basename(p) for p in eng.items], ["1.mp3", "2.png", "10.png"])
+
+            # remove_indices (현재 항목 이전 제거 -> current_index 감소)
+            removed, cur_removed = eng.remove_indices([0])
+            self.assertEqual((removed, cur_removed), (1, False))
+            self.assertEqual(eng.current_index, 1)
+
+            # cycle_repeat_mode 및 compute_next_index
+            self.assertEqual(eng.cycle_repeat_mode(), "all")
+            self.assertTrue(eng.is_repeat_all)
+            self.assertEqual(eng.cycle_repeat_mode(), "one")
+            self.assertFalse(eng.is_repeat_all)
+            # repeat_mode == "one": 자동 종료는 현재 인덱스 유지, 수동 이동은 순환
+            self.assertEqual(eng.compute_next_index(forward=True, manual=False), 1)
+            self.assertEqual(eng.compute_next_index(forward=True, manual=True), 0)
+            self.assertEqual(eng.cycle_repeat_mode(), "none")
+            self.assertEqual(eng.compute_next_index(forward=True, manual=False), -1)
+
+            # shuffle 경계 (repeat none vs all / manual)
+            eng.is_shuffle = True
+            eng.rebuild_shuffle_order(keep_current=True)
+            eng.current_index = eng.shuffle_order[-1]
+            self.assertEqual(eng.compute_next_index(forward=True, manual=False), -1)
+            wrapped = eng.compute_next_index(forward=True, manual=True)
+            self.assertIn(wrapped, range(len(eng.items)))
+
+            eng.clear()
+            self.assertEqual(eng.items, [])
+            self.assertEqual(eng.current_index, -1)
+            self.assertEqual(eng.shuffle_order, [])
+
+    def test_win32_utils_startup_registry_mocked(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_file = os.path.join(tmpdir, "ambient.mp3")
+            with open(media_file, "wb") as fh:
+                fh.write(b"ID3")
+
+            cmd = win32_utils.build_startup_command(media_file, PROJECT_ROOT)
+            self.assertIn(os.path.abspath(media_file), cmd)
+            if not getattr(sys, "frozen", False):
+                self.assertIn(os.path.join(PROJECT_ROOT, "main.py"), cmd)
+
+            reg_store = {}
+            mock_key = MagicMock()
+            mock_key.__enter__.return_value = mock_key
+            mock_key.__exit__.return_value = False
+
+            fake_winreg = MagicMock()
+            fake_winreg.HKEY_CURRENT_USER = 1
+            fake_winreg.KEY_READ = 2
+            fake_winreg.KEY_SET_VALUE = 4
+            fake_winreg.REG_SZ = 1
+            fake_winreg.OpenKey.return_value = mock_key
+
+            def fake_set(key, name, reserved, rtype, val):
+                reg_store[name] = val
+
+            def fake_query(key, name):
+                if name not in reg_store:
+                    raise FileNotFoundError(name)
+                return (reg_store[name], 1)
+
+            def fake_delete(key, name):
+                if name not in reg_store:
+                    raise FileNotFoundError(name)
+                del reg_store[name]
+
+            fake_winreg.SetValueEx.side_effect = fake_set
+            fake_winreg.QueryValueEx.side_effect = fake_query
+            fake_winreg.DeleteValue.side_effect = fake_delete
+
+            ok, _msg = win32_utils.set_startup_auto_play(
+                os.path.join(tmpdir, "missing.mp3"), PROJECT_ROOT, has_winreg=True, winreg_mod=fake_winreg
+            )
+            self.assertFalse(ok)
+
+            ok_set, msg_set = win32_utils.set_startup_auto_play(
+                media_file, PROJECT_ROOT, has_winreg=True, winreg_mod=fake_winreg
+            )
+            self.assertTrue(ok_set)
+            self.assertIn("ambient.mp3", msg_set)
+            self.assertEqual(
+                win32_utils.get_startup_registered_file(has_winreg=True, winreg_mod=fake_winreg),
+                os.path.abspath(media_file),
+            )
+
+            ok_del, _ = win32_utils.remove_startup_auto_play(has_winreg=True, winreg_mod=fake_winreg)
+            self.assertTrue(ok_del)
+            self.assertEqual(
+                win32_utils.get_startup_registered_file(has_winreg=True, winreg_mod=fake_winreg),
+                "",
+            )
+            ok_del2, _ = win32_utils.remove_startup_auto_play(has_winreg=True, winreg_mod=fake_winreg)
+            self.assertFalse(ok_del2)
+
 
 class TestLocalMediaPlayerOffscreen(unittest.TestCase):
     @classmethod
@@ -133,6 +356,16 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication(sys.argv)
         theme.apply_dpi_and_fonts(cls.app)
         cls.app.setStyleSheet(theme.build_qss())
+
+    def tearDown(self):
+        QApplication.processEvents()
+
+    def _dispose_player(self, player: mp.LocalMediaPlayer) -> None:
+        if not player._is_cleaned_up:
+            player._cleanup_instance_resources()
+        player.close()
+        player.deleteLater()
+        QApplication.processEvents()
 
     def test_passthrough_dpi_policy_active(self):
         self.assertEqual(
@@ -208,8 +441,7 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
             mock_save.assert_called_once()
             panel.stop_panel_interaction()
         finally:
-            p1._cleanup_instance_resources()
-            p1.close()
+            self._dispose_player(p1)
             mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
 
     def test_animated_graphics_view_hidpi_and_motion_disabled(self):
@@ -251,6 +483,8 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
         finally:
             view.clear_view()
             view.close()
+            view.deleteLater()
+            QApplication.processEvents()
 
     def test_seek_slider_missing_file_guard_and_playback_finished(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -289,8 +523,7 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
                 p1._on_media_finished()
                 self.assertEqual(p1.btn_play_pause.text(), "재생")
             finally:
-                p1._cleanup_instance_resources()
-                p1.close()
+                self._dispose_player(p1)
                 mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
 
     def test_multi_window_title_preserved_and_solo_mute_does_not_leak(self):
@@ -327,12 +560,8 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
                 saved = storage.load_app_settings(settings_path)
                 self.assertFalse(saved["is_muted"])
             finally:
-                if not p1._is_cleaned_up:
-                    p1._cleanup_instance_resources()
-                    p1.close()
-                if not p2._is_cleaned_up:
-                    p2._cleanup_instance_resources()
-                    p2.close()
+                self._dispose_player(p1)
+                self._dispose_player(p2)
                 mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
 
     def test_startup_registry_parsing_and_dialog_filter(self):
@@ -369,8 +598,7 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
                 for ext in ("*.mp4", "*.m4v", "*.mp3", "*.flac", "*.png", "*.webp"):
                     self.assertIn(ext, filter_arg)
             finally:
-                p1._cleanup_instance_resources()
-                p1.close()
+                self._dispose_player(p1)
                 mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
 
     def test_multi_window_solo_and_playlist_flow(self):
@@ -425,10 +653,205 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
                 self.assertEqual(saved["volume"], 60)
                 self.assertEqual(saved["transition_mode"], 4)
             finally:
-                p2._cleanup_instance_resources()
-                p2.close()
-                p1._cleanup_instance_resources()
-                p1.close()
+                self._dispose_player(p2)
+                self._dispose_player(p1)
+                mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
+
+    def test_animated_graphics_view_transitions_and_movie_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gif_path = os.path.join(tmpdir, "anim.gif")
+            with open(gif_path, "wb") as f:
+                f.write(_build_two_frame_gif_bytes())
+
+            reader = QImageReader(gif_path)
+            self.assertTrue(reader.supportsAnimation())
+            self.assertGreater(reader.imageCount(), 1)
+            del reader
+
+            view = widgets.AnimatedGraphicsView()
+            view.resize(240, 160)
+            view.show()
+            try:
+                p1 = QPixmap(120, 80)
+                p1.fill(QColor(theme.TOKENS["--filament-orange"]))
+                p2 = QPixmap(120, 80)
+                p2.fill(QColor(theme.TOKENS["--filament-gold"]))
+                p3 = QPixmap(120, 80)
+                p3.fill(QColor(theme.TOKENS["--filament-red"]))
+
+                # 모드 1 (즉시 전환)
+                view.transition_mode = 1
+                self.assertTrue(view.show_image(p1))
+                self.assertTrue(view.show_image(p2))
+                self.assertFalse(view.is_animating)
+
+                # 모드 2, 3, 4 스텝 & 완료 검증
+                for mode in (2, 3, 4):
+                    view.transition_mode = mode
+                    self.assertTrue(view.show_image(p3, force=True))
+                    self.assertTrue(view.is_animating)
+                    view._on_anim_step(0.25)
+                    view._on_anim_step(0.5)
+                    view._on_anim_step(0.75)
+                    view._on_anim_finished()
+                    self.assertFalse(view.is_animating)
+                    self.assertIs(view.current_raw_pixmap, p3)
+
+                # 애니메이션 중 force=False 차단 vs force=True 중단 후 새 이미지 적용
+                view.transition_mode = 2
+                self.assertTrue(view.show_image(p1))
+                self.assertFalse(view.show_image(p2, force=False))
+                self.assertTrue(view.show_image(p2, force=True))
+                view.anim.stop()
+                view._on_anim_finished()
+                self.assertIs(view.current_raw_pixmap, p2)
+
+                view.refresh_scale_on_resize()
+                self.assertFalse(view.front_item.pixmap().isNull())
+
+                # QMovie 애니메이션 GIF 재생/일시정지/정리
+                self.assertTrue(view.show_movie(gif_path))
+                self.assertTrue(view.is_movie_active)
+                self.assertIsNotNone(view._movie)
+                view.set_movie_paused(True)
+                view.refresh_scale_on_resize()
+                view.clear_view()
+                self.assertFalse(view.is_movie_active)
+                self.assertIsNone(view._movie)
+                self.assertIsNone(view.current_raw_pixmap)
+            finally:
+                view.clear_view()
+                view.close()
+                view.deleteLater()
+                QApplication.processEvents()
+
+    def test_detachable_panel_all_modes_and_sync_bottom_geometry(self):
+        prev_settings = mp.LocalMediaPlayer.SHARED_SETTINGS
+        mp.LocalMediaPlayer.SHARED_SETTINGS = copy.deepcopy(storage.DEFAULT_SETTINGS)
+        p1 = mp.LocalMediaPlayer()
+        p1.setGeometry(100, 80, 640, 360)
+        p1.show()
+        try:
+            panel = p1.playlist_panel
+            panel.show_panel()
+            panel.set_panel_mode("right", notify=False)
+            self.assertEqual(panel.mode, "right")
+            self.assertIs(panel.parent(), p1.central_widget)
+
+            panel.bottom_height = 240
+            panel.set_panel_mode("bottom", notify=False)
+            self.assertEqual(panel.mode, "bottom")
+            self.assertIsNone(panel.parent())
+            panel.sync_bottom_geometry()
+            self.assertEqual(panel.width(), p1.frameGeometry().width())
+            self.assertGreaterEqual(panel.height(), 180)
+
+            panel.set_panel_mode("floating", notify=False)
+            self.assertEqual(panel.mode, "floating")
+            self.assertIsNone(panel.parent())
+
+            panel.set_panel_mode("right", notify=False)
+            self.assertEqual(panel.mode, "right")
+            self.assertIs(panel.parent(), p1.central_widget)
+        finally:
+            self._dispose_player(p1)
+            mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
+
+    def test_player_popups_rate_seek_playlist_editing_and_animated_gif(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_settings = mp.LocalMediaPlayer.SHARED_SETTINGS
+            mp.LocalMediaPlayer.SHARED_SETTINGS = copy.deepcopy(storage.DEFAULT_SETTINGS)
+            p1 = mp.LocalMediaPlayer()
+            p1.settings_file = os.path.join(tmpdir, "settings.json")
+            try:
+                # 1. 점프/인터벌 팝업 유효성 검증 (state="error" 및 정상 갱신)
+                p1.open_jump_popup()
+                p1.jump_input.setText("0")
+                p1._execute_custom_jump()
+                self.assertEqual(p1.jump_input.property("state"), "error")
+
+                p1.jump_input.setText("abc")
+                p1._execute_custom_jump()
+                self.assertEqual(p1.jump_input.property("state"), "error")
+
+                p1.jump_input.setText("15")
+                p1._execute_custom_jump()
+                self.assertEqual(p1.custom_seek_sec, 15)
+                self.assertEqual(p1.btn_seek_unit.text(), "15s")
+
+                p1.open_slideshow_interval_popup()
+                p1.interval_input.setText("0.2")
+                p1._execute_slideshow_interval()
+                self.assertEqual(p1.interval_input.property("state"), "error")
+
+                p1.interval_input.setText("2.5")
+                p1._execute_slideshow_interval()
+                self.assertEqual(p1.image_slideshow_interval, 2500)
+
+                # 2. 배속 조절 및 리셋 + 경계 클램프
+                p1.adjust_playback_rate(delta=0.25)
+                self.assertAlmostEqual(p1.playback_rate, 1.25)
+                p1.adjust_playback_rate(delta=5.0)
+                self.assertAlmostEqual(p1.playback_rate, 4.0)
+                p1.adjust_playback_rate(delta=-5.0)
+                self.assertAlmostEqual(p1.playback_rate, 0.25)
+                p1.adjust_playback_rate(reset=True)
+                self.assertAlmostEqual(p1.playback_rate, 1.0)
+
+                # 3. seek_relative 음수 소수점 오프셋 포맷 (-1500ms -> -1.5초)
+                p1.stack.setCurrentIndex(p1.STACK_VIDEO)
+                with patch.object(p1.player, "position", return_value=5000), \
+                     patch.object(p1.player, "duration", return_value=20000), \
+                     patch.object(p1.player, "setPosition") as mock_pos:
+                    p1.seek_relative(-1500)
+                mock_pos.assert_called_once_with(3500)
+                self.assertIn("-1.5초", p1.osd_label.text())
+
+                # 4. 재생목록 이동 / 선택 제거 / 비우기 (STACK_GUIDE 복귀) + 애니메이션 GIF 로드/일시정지
+                img1 = os.path.join(tmpdir, "a.png")
+                img2 = os.path.join(tmpdir, "b.png")
+                for img_p in (img1, img2):
+                    im = QImage(32, 32, QImage.Format.Format_ARGB32)
+                    im.fill(QColor(theme.TOKENS["--filament-orange"]))
+                    im.save(img_p, "PNG")
+                gif_path = os.path.join(tmpdir, "c_anim.gif")
+                with open(gif_path, "wb") as f:
+                    f.write(_build_two_frame_gif_bytes())
+
+                p1._append_paths_to_playlist([img1, img2, gif_path])
+                self.assertEqual(len(p1.playlist), 3)
+
+                p1.playlist_widget.setCurrentRow(0)
+                p1.move_playlist_item(1)
+                self.assertEqual(os.path.basename(p1.playlist[1]), "a.png")
+
+                # GIF 로드 시 QMovie 활성화 및 image_timer 미동작
+                gif_idx = p1.playlist.index(gif_path)
+                p1.load_media(gif_idx, force=True)
+                self.assertEqual(p1.stack.currentIndex(), p1.STACK_IMAGE)
+                self.assertTrue(p1.image_view.is_movie_active)
+                self.assertFalse(p1.image_timer.isActive())
+
+                p1.toggle_play_pause()
+                self.assertTrue(p1.is_image_paused)
+                self.assertIn("GIF 일시정지", p1.osd_label.text())
+                p1.toggle_play_pause()
+                self.assertFalse(p1.is_image_paused)
+                self.assertIn("GIF 재생", p1.osd_label.text())
+
+                # 선택 항목 제거
+                p1.playlist_widget.clearSelection()
+                p1.playlist_widget.setCurrentRow(0)
+                p1.remove_selected_playlist_items()
+                self.assertEqual(len(p1.playlist), 2)
+
+                # 전체 비우기 -> STACK_GUIDE 복귀
+                p1.clear_playlist()
+                self.assertEqual(p1.playlist, [])
+                self.assertEqual(p1.stack.currentIndex(), p1.STACK_GUIDE)
+                self.assertFalse(p1.image_view.is_movie_active)
+            finally:
+                self._dispose_player(p1)
                 mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
 
 

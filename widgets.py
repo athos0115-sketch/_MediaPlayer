@@ -7,15 +7,18 @@ from PyQt6.QtCore import (
     QVariantAnimation
 )
 from PyQt6.QtGui import (
-    QBrush, QCursor, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
-    QPolygonF, QTransform
+    QBrush, QCursor, QLinearGradient, QMovie, QPainter, QPainterPath, QPen,
+    QPixmap, QPolygonF, QTransform
 )
 from PyQt6.QtWidgets import (
     QApplication, QFrame, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView,
     QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 )
 
-from storage import compute_magnetic_snap
+from storage import (
+    compute_magnetic_snap, compute_resized_rect, cursor_shape_for_edges,
+    detect_rect_resize_edges
+)
 from theme import (
     MOTION_ENABLED, RIM_CLAMP_MAX, RIM_CLAMP_MIN, float_token, ms_int,
     paint_ember_core_dot, paint_warm_rim_light, px_int, qcolor, repolish,
@@ -268,42 +271,20 @@ class DetachablePanel(QWidget):
                     return Qt.Edge.LeftEdge
             return Qt.Edge(0)
 
-        rect = self.frameGeometry()
-        if not rect.adjusted(-2, -2, 2, 2).contains(global_pos):
-            return Qt.Edge(0)
-
-        edges = Qt.Edge(0)
-        if self.mode in ("floating", "bottom"):
-            if global_pos.x() <= rect.left() + m:
-                edges |= Qt.Edge.LeftEdge
-            elif global_pos.x() >= rect.right() - m:
-                edges |= Qt.Edge.RightEdge
-
-        if global_pos.y() <= rect.top() + m:
-            edges |= Qt.Edge.TopEdge
-        elif global_pos.y() >= rect.bottom() - m:
-            edges |= Qt.Edge.BottomEdge
-
-        return edges
+        return detect_rect_resize_edges(
+            self.frameGeometry(),
+            global_pos,
+            margin=m,
+            allow_horizontal=self.mode in ("floating", "bottom"),
+            allow_vertical=True,
+        )
 
     def update_panel_cursor(self, edges: Qt.Edge) -> None:
-        if not edges:
+        shape = cursor_shape_for_edges(edges)
+        if shape is None:
             self.unsetCursor()
-            return
-        if edges in (
-            Qt.Edge.TopEdge | Qt.Edge.LeftEdge,
-            Qt.Edge.BottomEdge | Qt.Edge.RightEdge,
-        ):
-            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        elif edges in (
-            Qt.Edge.TopEdge | Qt.Edge.RightEdge,
-            Qt.Edge.BottomEdge | Qt.Edge.LeftEdge,
-        ):
-            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
-        elif edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
-        elif edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
-            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.setCursor(shape)
 
     def start_panel_interaction(self, global_pos: QPoint) -> bool:
         edges = self.detect_panel_resize_edges(global_pos)
@@ -340,23 +321,13 @@ class DetachablePanel(QWidget):
                 self.player_win._force_layout_sync()
                 return True
 
-            g = QRect(self._resize_start_geom)
-            min_w, min_h = self.minimumWidth(), self.minimumHeight()
-
-            if self._resize_edges & Qt.Edge.LeftEdge:
-                if g.right() - (g.left() + delta.x()) >= min_w:
-                    g.setLeft(g.left() + delta.x())
-            elif self._resize_edges & Qt.Edge.RightEdge:
-                if g.width() + delta.x() >= min_w:
-                    g.setWidth(g.width() + delta.x())
-
-            if self._resize_edges & Qt.Edge.TopEdge:
-                if g.bottom() - (g.top() + delta.y()) >= min_h:
-                    g.setTop(g.top() + delta.y())
-            elif self._resize_edges & Qt.Edge.BottomEdge:
-                if g.height() + delta.y() >= min_h:
-                    g.setHeight(g.height() + delta.y())
-
+            g = compute_resized_rect(
+                self._resize_start_geom,
+                self._resize_edges,
+                delta,
+                self.minimumWidth(),
+                self.minimumHeight(),
+            )
             self.setGeometry(g)
             if self.mode == "bottom":
                 self.bottom_height = g.height()
@@ -451,10 +422,64 @@ class AnimatedGraphicsView(QGraphicsView):
 
         self.transition_mode = 4
         self.is_animating = False
+        self._movie: QMovie | None = None
+        self.is_movie_active: bool = False
 
         self.anim = QVariantAnimation(self)
         self.anim.valueChanged.connect(self._on_anim_step)
         self.anim.finished.connect(self._on_anim_finished)
+
+    def _stop_movie(self) -> None:
+        if self._movie is not None:
+            self._movie.stop()
+            try:
+                self._movie.frameChanged.disconnect(self._on_movie_frame)
+            except (TypeError, RuntimeError):
+                pass
+            self._movie.setFileName("")
+            self._movie.deleteLater()
+            self._movie = None
+        self.is_movie_active = False
+
+    def _on_movie_frame(self, _frame_number: int = 0) -> None:
+        if not self.is_movie_active or self._movie is None:
+            return
+        pix = self._movie.currentPixmap()
+        if not pix.isNull():
+            self.current_raw_pixmap = pix
+            scaled = self._fit_pixmap_to_view(pix)
+            self.front_item.setPixmap(scaled)
+            self._center_item(self.front_item)
+
+    def show_movie(self, gif_path: str, play_sound_callback=None) -> bool:
+        self.anim.stop()
+        self._stop_movie()
+
+        movie = QMovie(gif_path, parent=self)
+        if not gif_path or not movie.isValid():
+            movie.setFileName("")
+            movie.deleteLater()
+            return False
+
+        movie.frameChanged.connect(self._on_movie_frame)
+        self.front_item.setPixmap(QPixmap())
+        self.back_item.setPixmap(QPixmap())
+        self._movie = movie
+        self.is_movie_active = True
+        self.is_animating = False
+        self.current_raw_pixmap = None
+        self.next_raw_pixmap = None
+        self._reset_item_states()
+
+        movie.start()
+        self._on_movie_frame()
+        if play_sound_callback:
+            play_sound_callback()
+        return True
+
+    def set_movie_paused(self, paused: bool) -> None:
+        if self._movie is not None:
+            self._movie.setPaused(paused)
 
     def _fit_pixmap_to_view(self, raw_pixmap: QPixmap) -> QPixmap:
         if not raw_pixmap or raw_pixmap.isNull():
@@ -637,6 +662,8 @@ class AnimatedGraphicsView(QGraphicsView):
             else:
                 return False
 
+        self._stop_movie()
+
         if (
             self.current_raw_pixmap is None
             or self.transition_mode == 1
@@ -735,11 +762,15 @@ class AnimatedGraphicsView(QGraphicsView):
         if self.is_animating:
             return
         self._reset_item_states()
+        if self.is_movie_active and self._movie is not None:
+            self._on_movie_frame()
+            return
         if self.current_raw_pixmap and not self.current_raw_pixmap.isNull():
             self.front_item.setPixmap(self._fit_pixmap_to_view(self.current_raw_pixmap))
             self._center_item(self.front_item)
 
     def clear_view(self) -> None:
+        self._stop_movie()
         self.anim.stop()
         self.is_animating = False
         self.current_raw_pixmap = None

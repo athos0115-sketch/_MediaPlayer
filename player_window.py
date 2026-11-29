@@ -1,34 +1,36 @@
 """MediaPlayer 메인 윈도우 모듈 (로컬 동영상 · 오디오 · 이미지 전용)."""
 
 import os
-import random
-import re
 import sys
 
-from natsort import natsorted
-
 from PyQt6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl
-from PyQt6.QtGui import QAction, QCursor, QKeySequence, QShortcut
+from PyQt6.QtGui import QAction, QCursor, QImageReader, QKeySequence, QShortcut
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QSoundEffect
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QListWidget, QMainWindow, QMenu, QPushButton, QSizePolicy,
-    QSlider, QStackedWidget, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget
+    QAbstractItemView, QApplication, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
+    QPushButton, QSizePolicy, QSlider, QStackedWidget, QStyle,
+    QSystemTrayIcon, QVBoxLayout, QWidget
 )
 
+from playlist_engine import PlaylistEngine, REPEAT_MODES
 from storage import (
-    AUDIO_EXTS, GWL_STYLE, HAS_WIN32, HAS_WINREG, IMAGE_EXTS,
-    STARTUP_APP_NAME, STARTUP_REG_PATH, SUPPORTED_EXTS, VIDEO_EXTS,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
-    build_multi_size_qicon, compute_magnetic_snap, ctypes,
+    AUDIO_EXTS, HAS_WIN32, HAS_WINREG, IMAGE_EXTS, VIDEO_EXTS,
+    build_multi_size_qicon, compute_magnetic_snap, compute_resized_rect,
+    cursor_shape_for_edges, detect_rect_resize_edges,
     ensure_default_transition_sound, format_ms_to_time, get_data_root_dir,
     load_app_settings, load_auto_oriented_pixmap, resolve_app_icon_path,
-    resolve_asset_path, save_app_settings, winreg, wintypes
+    resolve_asset_path, save_app_settings, winreg
 )
 from theme import repolish
 from widgets import (
     AnimatedGraphicsView, DetachablePanel, EmberDotWidget, WarmRimFrame
+)
+from win32_utils import (
+    build_startup_command, enable_aero_snap_style, get_startup_registered_file,
+    is_cursor_over_hwnds, remove_startup_auto_play, set_startup_auto_play,
+    set_window_topmost
 )
 
 
@@ -77,12 +79,10 @@ class LocalMediaPlayer(QMainWindow):
         self.setAcceptDrops(True)
         self.setMouseTracking(True)
 
-        self.playlist: list[str] = []
-        self.current_index: int = -1
-
         data_root = get_data_root_dir()
         self.settings_file = os.path.join(data_root, "settings.json")
-        self._init_shared_repositories()
+        if LocalMediaPlayer.SHARED_SETTINGS is None:
+            LocalMediaPlayer.SHARED_SETTINGS = load_app_settings(self.settings_file)
 
         cfg = LocalMediaPlayer.SHARED_SETTINGS
         self.drag_pos = QPoint()
@@ -95,14 +95,17 @@ class LocalMediaPlayer(QMainWindow):
         self.is_slider_dragging = False
         self.custom_seek_sec = cfg.get("custom_seek_sec", 89)
         self.playback_rate = float(cfg.get("playback_rate", 1.0))
-        self.is_shuffle = bool(cfg.get("is_shuffle", False))
-        self.is_repeat_all = bool(cfg.get("is_repeat_all", False))
+        init_repeat_mode = cfg.get("repeat_mode")
+        if init_repeat_mode not in REPEAT_MODES:
+            init_repeat_mode = "all" if bool(cfg.get("is_repeat_all", False)) else "none"
+        self.playlist_engine = PlaylistEngine(
+            is_shuffle=bool(cfg.get("is_shuffle", False)),
+            repeat_mode=init_repeat_mode,
+        )
         self.is_always_on_top = bool(cfg.get("always_on_top", False))
         self.is_muted = bool(cfg.get("is_muted", False))
         self._muted_by_solo = False
         self._initial_volume_percent = max(0, min(100, int(cfg.get("volume", 70))))
-        self.shuffle_order: list[int] = []
-        self.shuffle_pos: int = -1
 
         self.image_slideshow_interval = max(500, int(cfg.get("image_slideshow_interval", 5000)))
         self.image_timer = QTimer(self)
@@ -148,9 +151,61 @@ class LocalMediaPlayer(QMainWindow):
         if initial_paths:
             QTimer.singleShot(80, lambda: self._append_paths_to_playlist(initial_paths))
 
-    def _init_shared_repositories(self) -> None:
-        if LocalMediaPlayer.SHARED_SETTINGS is None:
-            LocalMediaPlayer.SHARED_SETTINGS = load_app_settings(self.settings_file)
+    @property
+    def playlist(self) -> list[str]:
+        return self.playlist_engine.items
+
+    @playlist.setter
+    def playlist(self, value: list[str]) -> None:
+        self.playlist_engine.items = list(value) if value is not None else []
+
+    @property
+    def current_index(self) -> int:
+        return self.playlist_engine.current_index
+
+    @current_index.setter
+    def current_index(self, value: int) -> None:
+        self.playlist_engine.current_index = int(value)
+
+    @property
+    def is_shuffle(self) -> bool:
+        return self.playlist_engine.is_shuffle
+
+    @is_shuffle.setter
+    def is_shuffle(self, value: bool) -> None:
+        self.playlist_engine.is_shuffle = bool(value)
+
+    @property
+    def repeat_mode(self) -> str:
+        return self.playlist_engine.repeat_mode
+
+    @repeat_mode.setter
+    def repeat_mode(self, value: str) -> None:
+        self.playlist_engine.repeat_mode = value if value in REPEAT_MODES else "none"
+
+    @property
+    def is_repeat_all(self) -> bool:
+        return self.playlist_engine.is_repeat_all
+
+    @is_repeat_all.setter
+    def is_repeat_all(self, value: bool) -> None:
+        self.playlist_engine.is_repeat_all = bool(value)
+
+    @property
+    def shuffle_order(self) -> list[int]:
+        return self.playlist_engine.shuffle_order
+
+    @shuffle_order.setter
+    def shuffle_order(self, value: list[int]) -> None:
+        self.playlist_engine.shuffle_order = list(value) if value is not None else []
+
+    @property
+    def shuffle_pos(self) -> int:
+        return self.playlist_engine.shuffle_pos
+
+    @shuffle_pos.setter
+    def shuffle_pos(self, value: int) -> None:
+        self.playlist_engine.shuffle_pos = int(value)
 
     def _restore_saved_ui_state(self) -> None:
         cfg = LocalMediaPlayer.SHARED_SETTINGS
@@ -186,6 +241,7 @@ class LocalMediaPlayer(QMainWindow):
             "transition_mode": self.image_view.transition_mode,
             "image_slideshow_interval": self.image_slideshow_interval,
             "is_shuffle": self.is_shuffle,
+            "repeat_mode": self.repeat_mode,
             "is_repeat_all": self.is_repeat_all,
             "always_on_top": self.is_always_on_top,
             "panels": {
@@ -217,19 +273,7 @@ class LocalMediaPlayer(QMainWindow):
                 self._apply_always_on_top_native()
 
     def _enable_windows_aero_snap_style(self) -> None:
-        try:
-            hwnd = int(self.winId())
-            user32 = ctypes.windll.user32
-            user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-            user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-
-            style = user32.GetWindowLongPtrW(hwnd, GWL_STYLE)
-            new_style = style | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SYSMENU
-            user32.SetWindowLongPtrW(hwnd, GWL_STYLE, new_style)
-        except Exception as e:
-            print(f"[Win32 스타일 적용 참고] {e}")
+        enable_aero_snap_style(int(self.winId()))
 
     def _all_overlay_windows(self) -> list:
         return [
@@ -245,48 +289,14 @@ class LocalMediaPlayer(QMainWindow):
     def _sync_overlay_zorder_native(self, overlay_widget) -> None:
         if not overlay_widget or not overlay_widget.isWindow():
             return
-        if HAS_WIN32:
-            try:
-                hwnd = int(overlay_widget.winId())
-                HWND_TOPMOST = -1
-                HWND_NOTOPMOST = -2
-                SWP_NOMOVE = 0x0002
-                SWP_NOSIZE = 0x0001
-                SWP_NOACTIVATE = 0x0010
-                user32 = ctypes.windll.user32
-                user32.SetWindowPos.argtypes = [
-                    wintypes.HWND, wintypes.HWND,
-                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-                ]
-                user32.SetWindowPos.restype = wintypes.BOOL
-                insert_after = HWND_TOPMOST if self.is_always_on_top else HWND_NOTOPMOST
-                user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-            except Exception:
-                pass
+        set_window_topmost(int(overlay_widget.winId()), self.is_always_on_top)
 
     def _apply_always_on_top_native(self) -> None:
-        if HAS_WIN32:
-            try:
-                hwnd = int(self.winId())
-                HWND_TOPMOST = -1
-                HWND_NOTOPMOST = -2
-                SWP_NOMOVE = 0x0002
-                SWP_NOSIZE = 0x0001
-                SWP_NOACTIVATE = 0x0010
-                user32 = ctypes.windll.user32
-                user32.SetWindowPos.argtypes = [
-                    wintypes.HWND, wintypes.HWND,
-                    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-                ]
-                user32.SetWindowPos.restype = wintypes.BOOL
-                insert_after = HWND_TOPMOST if self.is_always_on_top else HWND_NOTOPMOST
-                user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-                for ov in self._all_overlay_windows():
-                    if ov.isVisible():
-                        self._sync_overlay_zorder_native(ov)
-                return
-            except Exception as e:
-                print(f"[Win32 항상 위 적용 참고] {e}")
+        if set_window_topmost(int(self.winId()), self.is_always_on_top):
+            for ov in self._all_overlay_windows():
+                if ov.isVisible():
+                    self._sync_overlay_zorder_native(ov)
+            return
 
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.is_always_on_top)
         self.show()
@@ -342,14 +352,14 @@ class LocalMediaPlayer(QMainWindow):
         for inst in LocalMediaPlayer.ACTIVE_INSTANCES:
             if inst is not exclude_widget and inst.isVisible() and not inst.isMinimized():
                 targets.append(inst.frameGeometry())
-            for panel in inst._all_managed_panels():
-                if (
-                    panel is not None
-                    and panel is not exclude_widget
-                    and panel.isVisible()
-                    and panel.mode in ("bottom", "floating")
-                ):
-                    targets.append(panel.frameGeometry())
+            panel = inst.playlist_panel
+            if (
+                panel is not None
+                and panel is not exclude_widget
+                and panel.isVisible()
+                and panel.mode in ("bottom", "floating")
+            ):
+                targets.append(panel.frameGeometry())
         return targets
 
     def _position_initial_window(self) -> None:
@@ -373,6 +383,8 @@ class LocalMediaPlayer(QMainWindow):
         self._bind_non_conflicting_shortcut("Ctrl+M", self.toggle_mute)
         self._bind_non_conflicting_shortcut("[", lambda: self.prev_media(force=True))
         self._bind_non_conflicting_shortcut("]", lambda: self.next_media(force=True))
+        self._bind_non_conflicting_shortcut("Ctrl+Shift+Up", lambda: self.move_playlist_item(-1))
+        self._bind_non_conflicting_shortcut("Ctrl+Shift+Down", lambda: self.move_playlist_item(1))
 
     def _init_media_core(self) -> None:
         self.player = QMediaPlayer(self)
@@ -421,50 +433,19 @@ class LocalMediaPlayer(QMainWindow):
         return f"{sec:.1f}"
 
     def _build_startup_command(self, target_media_path: str) -> str:
-        norm_media = os.path.abspath(target_media_path)
-        if getattr(sys, "frozen", False):
-            exe_path = os.path.abspath(sys.executable)
-            return f'"{exe_path}" "{norm_media}"'
-        py_exe = os.path.abspath(sys.executable)
-        pyw_exe = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-        runner = pyw_exe if os.path.exists(pyw_exe) else py_exe
-        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "main.py")
-        return f'"{runner}" "{script_path}" "{norm_media}"'
+        return build_startup_command(target_media_path, os.path.dirname(os.path.abspath(__file__)))
 
     def get_startup_registered_file(self) -> str:
-        if not HAS_WINREG:
-            return ""
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_READ) as key:
-                val, _ = winreg.QueryValueEx(key, STARTUP_APP_NAME)
-                matches = re.findall(r'"([^"]+)"', str(val))
-                runner_names = {"python.exe", "pythonw.exe", "main.py"}
-                exe_norm = os.path.normcase(os.path.abspath(sys.executable))
-                valid_paths = [
-                    m for m in matches
-                    if os.path.basename(m).lower() not in runner_names
-                    and os.path.normcase(os.path.abspath(m)) != exe_norm
-                ]
-                return valid_paths[-1] if valid_paths else ""
-        except FileNotFoundError:
-            return ""
-        except Exception:
-            return ""
+        return get_startup_registered_file(has_winreg=HAS_WINREG, winreg_mod=winreg)
 
     def set_startup_auto_play(self, file_path: str) -> None:
-        if not HAS_WINREG:
-            self.show_osd("Windows 환경에서만 지원하는 기능입니다")
-            return
-        if not file_path or not os.path.isfile(file_path):
-            self.show_osd("유효한 파일이 아닙니다")
-            return
-        try:
-            cmd = self._build_startup_command(file_path)
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, STARTUP_APP_NAME, 0, winreg.REG_SZ, cmd)
-            self.show_osd(f"부팅 시 자동 재생 등록됨: {os.path.basename(file_path)}", duration=3500)
-        except Exception as e:
-            self.show_osd(f"레지스트리 등록 실패: {e}", duration=3500)
+        ok, msg = set_startup_auto_play(
+            file_path,
+            os.path.dirname(os.path.abspath(__file__)),
+            has_winreg=HAS_WINREG,
+            winreg_mod=winreg,
+        )
+        self.show_osd(msg, duration=3500 if ok or "실패" in msg else 2000)
 
     def register_current_file_for_startup(self) -> None:
         if 0 <= self.current_index < len(self.playlist):
@@ -484,16 +465,9 @@ class LocalMediaPlayer(QMainWindow):
             self.set_startup_auto_play(file_path)
 
     def remove_startup_auto_play(self) -> None:
-        if not HAS_WINREG:
-            return
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.DeleteValue(key, STARTUP_APP_NAME)
-            self.show_osd("부팅 시 자동 실행 설정이 해제되었습니다", duration=3000)
-        except FileNotFoundError:
-            self.show_osd("등록된 부팅 자동 실행 설정이 없습니다")
-        except Exception as e:
-            self.show_osd(f"자동 실행 해제 실패: {e}")
+        ok, msg = remove_startup_auto_play(has_winreg=HAS_WINREG, winreg_mod=winreg)
+        if msg:
+            self.show_osd(msg, duration=3000 if ok else 2000)
 
     def _build_guide_page(self) -> QWidget:
         root = QWidget(self)
@@ -674,11 +648,16 @@ class LocalMediaPlayer(QMainWindow):
         self.playlist_widget = QListWidget(self.playlist_panel)
         self.playlist_widget.setProperty("role", "playlist")
         self.playlist_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.playlist_widget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.playlist_widget.itemDoubleClicked.connect(self._on_playlist_item_double_clicked)
         self.playlist_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.playlist_widget.customContextMenuRequested.connect(
             lambda pos: self.show_context_menu(self.playlist_widget.mapToGlobal(pos))
         )
+
+        self.sc_playlist_delete = QShortcut(QKeySequence("Delete"), self.playlist_widget)
+        self.sc_playlist_delete.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self.sc_playlist_delete.activated.connect(self.remove_selected_playlist_items)
 
         self.playlist_panel.set_content_widget(self.playlist_widget)
         self.playlist_panel.hide()
@@ -898,98 +877,44 @@ class LocalMediaPlayer(QMainWindow):
         if len(LocalMediaPlayer.ACTIVE_INSTANCES) == 1:
             self.tray_icon.show()
 
-    def _all_managed_panels(self) -> tuple:
-        return (self.playlist_panel,)
-
     def _detect_resize_edges(self, global_pos: QPoint) -> Qt.Edge:
         if self.isFullScreen() or self.isMaximized():
             return Qt.Edge(0)
-
-        rect = self.frameGeometry()
-        m = self.RESIZE_MARGIN
-        if not rect.adjusted(-2, -2, 2, 2).contains(global_pos):
-            return Qt.Edge(0)
-
-        edges = Qt.Edge(0)
-        if global_pos.x() <= rect.left() + m:
-            edges |= Qt.Edge.LeftEdge
-        elif global_pos.x() >= rect.right() - m:
-            edges |= Qt.Edge.RightEdge
-
-        if global_pos.y() <= rect.top() + m:
-            edges |= Qt.Edge.TopEdge
-        elif global_pos.y() >= rect.bottom() - m:
-            edges |= Qt.Edge.BottomEdge
-
-        return edges
+        return detect_rect_resize_edges(self.frameGeometry(), global_pos, margin=self.RESIZE_MARGIN)
 
     def _update_cursor_for_edges(self, edges: Qt.Edge) -> None:
-        if not edges:
+        shape = cursor_shape_for_edges(edges)
+        if shape is None:
             self.unsetCursor()
-            return
-        if edges in (
-            Qt.Edge.TopEdge | Qt.Edge.LeftEdge,
-            Qt.Edge.BottomEdge | Qt.Edge.RightEdge,
-        ):
-            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        elif edges in (
-            Qt.Edge.TopEdge | Qt.Edge.RightEdge,
-            Qt.Edge.BottomEdge | Qt.Edge.LeftEdge,
-        ):
-            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
-        elif edges in (Qt.Edge.LeftEdge, Qt.Edge.RightEdge):
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
-        elif edges in (Qt.Edge.TopEdge, Qt.Edge.BottomEdge):
-            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.setCursor(shape)
 
     def _perform_manual_resize(self, global_pos: QPoint) -> None:
         delta = global_pos - self._resize_start_global
-        g = QRect(self._resize_start_geom)
-        min_w, min_h = self.minimumWidth(), self.minimumHeight()
-
-        if self._resize_edges & Qt.Edge.LeftEdge:
-            new_left = g.left() + delta.x()
-            if g.right() - new_left >= min_w:
-                g.setLeft(new_left)
-        elif self._resize_edges & Qt.Edge.RightEdge:
-            new_w = g.width() + delta.x()
-            if new_w >= min_w:
-                g.setWidth(new_w)
-
-        if self._resize_edges & Qt.Edge.TopEdge:
-            new_top = g.top() + delta.y()
-            if g.bottom() - new_top >= min_h:
-                g.setTop(new_top)
-        elif self._resize_edges & Qt.Edge.BottomEdge:
-            new_h = g.height() + delta.y()
-            if new_h >= min_h:
-                g.setHeight(new_h)
-
+        g = compute_resized_rect(
+            self._resize_start_geom,
+            self._resize_edges,
+            delta,
+            self.minimumWidth(),
+            self.minimumHeight(),
+        )
         self.setGeometry(g)
 
     def _is_cursor_over_this_window(self, cursor_global: QPoint) -> bool:
         if HAS_WIN32:
-            try:
-                user32 = ctypes.windll.user32
-                pt = wintypes.POINT(cursor_global.x(), cursor_global.y())
-                hwnd_at = user32.WindowFromPoint(pt)
-                if not hwnd_at:
-                    return False
-                root_hwnd = user32.GetAncestor(hwnd_at, 2)
-                allowed_hwnds = {int(self.winId())}
-                for panel in self._all_managed_panels():
-                    if panel and panel.isVisible() and panel.isWindow():
-                        allowed_hwnds.add(int(panel.winId()))
-                for ov in self._all_overlay_windows():
-                    if ov and ov.isVisible() and ov.isWindow():
-                        allowed_hwnds.add(int(ov.winId()))
-                return root_hwnd in allowed_hwnds
-            except Exception:
-                pass
+            allowed_hwnds = {int(self.winId())}
+            if self.playlist_panel and self.playlist_panel.isVisible() and self.playlist_panel.isWindow():
+                allowed_hwnds.add(int(self.playlist_panel.winId()))
+            for ov in self._all_overlay_windows():
+                if ov and ov.isVisible() and ov.isWindow():
+                    allowed_hwnds.add(int(ov.winId()))
+            res = is_cursor_over_hwnds(cursor_global.x(), cursor_global.y(), allowed_hwnds)
+            if res is not None:
+                return res
         top_w = QApplication.topLevelAt(cursor_global)
         return (
             top_w is self
-            or top_w in self._all_managed_panels()
+            or top_w is self.playlist_panel
             or top_w in self._all_overlay_windows()
         )
 
@@ -1007,16 +932,16 @@ class LocalMediaPlayer(QMainWindow):
         ):
             if cursor_over_self:
                 panel_edge_found = False
-                for panel in self._all_managed_panels():
-                    if panel and panel.isVisible():
-                        p_edges = panel.detect_panel_resize_edges(cursor_global)
-                        if p_edges:
-                            panel.update_panel_cursor(p_edges)
-                            if panel.mode == "right":
-                                self._update_cursor_for_edges(p_edges)
-                            panel_edge_found = True
-                        else:
-                            panel.unsetCursor()
+                panel = self.playlist_panel
+                if panel and panel.isVisible():
+                    p_edges = panel.detect_panel_resize_edges(cursor_global)
+                    if p_edges:
+                        panel.update_panel_cursor(p_edges)
+                        if panel.mode == "right":
+                            self._update_cursor_for_edges(p_edges)
+                        panel_edge_found = True
+                    else:
+                        panel.unsetCursor()
 
                 if not panel_edge_found:
                     main_edges = self._detect_resize_edges(cursor_global)
@@ -1078,9 +1003,9 @@ class LocalMediaPlayer(QMainWindow):
     def _sync_attached_bottom_panels(self) -> None:
         if not self._ui_initialized:
             return
-        for panel in self._all_managed_panels():
-            if panel and panel.isVisible() and panel.mode == "bottom":
-                panel.sync_bottom_geometry()
+        panel = self.playlist_panel
+        if panel and panel.isVisible() and panel.mode == "bottom":
+            panel.sync_bottom_geometry()
 
     def _on_position_changed(self, position_ms: int) -> None:
         if not self.is_slider_dragging:
@@ -1186,10 +1111,12 @@ class LocalMediaPlayer(QMainWindow):
         self._sync_playlist_toggle_button()
         QTimer.singleShot(25, self._force_layout_sync)
 
-    def _set_panel_layout_mode(self, panel: DetachablePanel, mode: str) -> None:
-        panel.set_panel_mode(mode)
-        if not panel.isVisible():
-            panel.show_panel()
+    def _set_panel_layout_mode(self, mode: str) -> None:
+        if not self.playlist_panel:
+            return
+        self.playlist_panel.set_panel_mode(mode)
+        if not self.playlist_panel.isVisible():
+            self.playlist_panel.show_panel()
         self._sync_playlist_toggle_button()
 
     def show_context_menu(self, global_pos: QPoint) -> None:
@@ -1237,15 +1164,17 @@ class LocalMediaPlayer(QMainWindow):
         vol_label = "음소거" if self.is_muted else f"{round(self.audio_output.volume() * 100)}%"
         mode_menu = menu.addMenu(f"재생 모드 및 볼륨 ({self._get_mode_short_label()} · {vol_label})")
         self._style_popup_menu(mode_menu)
-        for s_flag, r_flag, m_title in (
-            (False, False, "1) 순차 재생 · 1회 재생 후 정지"),
-            (False, True, "2) 순차 재생 · 목록 전체 반복"),
-            (True, False, "3) 랜덤 셔플 · 1회 재생 후 정지"),
-            (True, True, "4) 랜덤 셔플 · 목록 전체 반복"),
+        for s_flag, r_mode, m_title in (
+            (False, "none", "순차 · 1회 재생"),
+            (False, "all", "순차 · 전체 반복"),
+            (False, "one", "순차 · 1곡 반복"),
+            (True, "none", "셔플 · 1회 재생"),
+            (True, "all", "셔플 · 전체 반복"),
+            (True, "one", "셔플 · 1곡 반복"),
         ):
             act_m = QAction(m_title, mode_menu, checkable=True)
-            act_m.setChecked(self.is_shuffle == s_flag and self.is_repeat_all == r_flag)
-            act_m.triggered.connect(lambda checked=False, sf=s_flag, rf=r_flag: self._set_matrix_mode(sf, rf))
+            act_m.setChecked(self.is_shuffle == s_flag and self.repeat_mode == r_mode)
+            act_m.triggered.connect(lambda checked=False, sf=s_flag, rm=r_mode: self._set_matrix_mode(sf, rm))
             mode_menu.addAction(act_m)
         mode_menu.addSeparator()
         act_mute = QAction("음소거\tCtrl+M", mode_menu, checkable=True)
@@ -1288,9 +1217,21 @@ class LocalMediaPlayer(QMainWindow):
         act_plist_vis.triggered.connect(self._toggle_playlist_panel)
         plist_menu.addAction(act_plist_vis)
         plist_menu.addSeparator()
-        plist_menu.addAction("우측에 결합", lambda: self._set_panel_layout_mode(self.playlist_panel, "right"))
-        plist_menu.addAction("하단에 결합 (폭 맞춤)", lambda: self._set_panel_layout_mode(self.playlist_panel, "bottom"))
-        plist_menu.addAction("독립 창으로 분리", lambda: self._set_panel_layout_mode(self.playlist_panel, "floating"))
+        plist_menu.addAction("우측에 결합", lambda: self._set_panel_layout_mode("right"))
+        plist_menu.addAction("하단에 결합 (폭 맞춤)", lambda: self._set_panel_layout_mode("bottom"))
+        plist_menu.addAction("독립 창으로 분리", lambda: self._set_panel_layout_mode("floating"))
+        plist_menu.addSeparator()
+        has_items = len(self.playlist) > 0
+        cur_row = self.playlist_widget.currentRow()
+        has_sel = cur_row >= 0 or bool(self.playlist_widget.selectedIndexes())
+        act_remove = plist_menu.addAction("선택 항목 제거\tDel", self.remove_selected_playlist_items)
+        act_move_up = plist_menu.addAction("위로 이동\tCtrl+Shift+↑", lambda: self.move_playlist_item(-1))
+        act_move_down = plist_menu.addAction("아래로 이동\tCtrl+Shift+↓", lambda: self.move_playlist_item(1))
+        act_clear = plist_menu.addAction("재생목록 비우기", self.clear_playlist)
+        act_remove.setEnabled(has_items and has_sel)
+        act_move_up.setEnabled(has_items and cur_row > 0)
+        act_move_down.setEnabled(has_items and 0 <= cur_row < len(self.playlist) - 1)
+        act_clear.setEnabled(has_items)
 
         menu.addSeparator()
 
@@ -1343,9 +1284,14 @@ class LocalMediaPlayer(QMainWindow):
         self._schedule_save_settings()
         self.show_osd(f"볼륨: {clamped}%")
 
-    def _set_matrix_mode(self, shuffle: bool, repeat_all: bool) -> None:
-        self.is_shuffle = shuffle
-        self.is_repeat_all = repeat_all
+    def _set_matrix_mode(self, shuffle: bool, repeat_mode: bool | str) -> None:
+        self.is_shuffle = bool(shuffle)
+        if isinstance(repeat_mode, bool):
+            self.repeat_mode = "all" if repeat_mode else "none"
+        elif repeat_mode in REPEAT_MODES:
+            self.repeat_mode = repeat_mode
+        else:
+            self.repeat_mode = "none"
         if self.is_shuffle:
             self._rebuild_shuffle_order(keep_current=True)
         if 0 <= self.current_index < len(self.playlist):
@@ -1389,7 +1335,12 @@ class LocalMediaPlayer(QMainWindow):
 
     def _get_mode_short_label(self) -> str:
         order_str = "셔플" if self.is_shuffle else "순차"
-        repeat_str = "전체반복" if self.is_repeat_all else "1회재생"
+        repeat_map = {
+            "one": "1곡반복",
+            "all": "전체반복",
+            "none": "1회재생",
+        }
+        repeat_str = repeat_map.get(self.repeat_mode, "1회재생")
         return f"{order_str}·{repeat_str}"
 
     def set_transition_preset(self, mode: int) -> None:
@@ -1410,16 +1361,19 @@ class LocalMediaPlayer(QMainWindow):
         )
         widget.move(self.mapToGlobal(local_center))
 
-    def open_jump_popup(self) -> None:
+    def _open_input_popup(self, line_edit: QLineEdit, initial_text: str) -> None:
         self._hide_all_input_popups()
-        self._clear_input_error(self.jump_input)
-        self._center_popup_widget(self.jump_input)
-        self.jump_input.setText(self._get_custom_seek_str())
-        self.jump_input.selectAll()
-        self.jump_input.show()
-        self._sync_overlay_zorder_native(self.jump_input)
-        self.jump_input.activateWindow()
-        self.jump_input.setFocus()
+        self._clear_input_error(line_edit)
+        self._center_popup_widget(line_edit)
+        line_edit.setText(initial_text)
+        line_edit.selectAll()
+        line_edit.show()
+        self._sync_overlay_zorder_native(line_edit)
+        line_edit.activateWindow()
+        line_edit.setFocus()
+
+    def open_jump_popup(self) -> None:
+        self._open_input_popup(self.jump_input, self._get_custom_seek_str())
 
     def _execute_custom_jump(self) -> None:
         text = self.jump_input.text().strip()
@@ -1455,15 +1409,7 @@ class LocalMediaPlayer(QMainWindow):
             self.show_osd("올바른 숫자를 입력하세요 (예: 89, 30)")
 
     def open_slideshow_interval_popup(self) -> None:
-        self._hide_all_input_popups()
-        self._clear_input_error(self.interval_input)
-        self._center_popup_widget(self.interval_input)
-        self.interval_input.setText(self._get_interval_sec_str())
-        self.interval_input.selectAll()
-        self.interval_input.show()
-        self._sync_overlay_zorder_native(self.interval_input)
-        self.interval_input.activateWindow()
-        self.interval_input.setFocus()
+        self._open_input_popup(self.interval_input, self._get_interval_sec_str())
 
     def _execute_slideshow_interval(self) -> None:
         text = self.interval_input.text().strip()
@@ -1485,7 +1431,11 @@ class LocalMediaPlayer(QMainWindow):
             self.setFocus()
             self.image_slideshow_interval = int(round(seconds * 1000))
             sec_str = self._get_interval_sec_str()
-            if self.stack.currentIndex() == self.STACK_IMAGE and not self.is_image_paused:
+            if (
+                self.stack.currentIndex() == self.STACK_IMAGE
+                and not self.is_image_paused
+                and not getattr(self.image_view, "is_movie_active", False)
+            ):
                 self.image_timer.start(self.image_slideshow_interval)
             self._schedule_save_settings()
             self.show_osd(f"이미지 자동 넘김 시간 설정 완료: {sec_str}초")
@@ -1503,43 +1453,14 @@ class LocalMediaPlayer(QMainWindow):
         self._append_paths_to_playlist(dropped_paths)
 
     def _append_paths_to_playlist(self, paths_list) -> None:
-        collected = []
-        for path in paths_list:
-            clean_path = os.path.normpath(path.strip('"').strip("'"))
-            if os.path.isdir(clean_path):
-                folder_files = []
-                for root, _, files in os.walk(clean_path):
-                    for f in files:
-                        ext = os.path.splitext(f)[1].lower()
-                        if ext in SUPPORTED_EXTS:
-                            folder_files.append(os.path.normpath(os.path.join(root, f)))
-                collected.extend(natsorted(folder_files))
-            elif os.path.isfile(clean_path):
-                ext = os.path.splitext(clean_path)[1].lower()
-                if ext in SUPPORTED_EXTS:
-                    collected.append(clean_path)
-
-        if not collected:
+        added_count, total_count, was_empty = self.playlist_engine.append_paths(paths_list)
+        if added_count == 0 and was_empty:
             self.show_osd("지원하지 않는 파일 형식입니다")
             return
+        if added_count == 0 and not was_empty:
+            self.show_osd("새로 추가할 항목이 없습니다 (이미 목록에 존재)")
+            return
 
-        collected = natsorted(collected)
-        was_empty = len(self.playlist) == 0
-        current_file = self.playlist[self.current_index] if (0 <= self.current_index < len(self.playlist)) else None
-
-        seen = set(self.playlist)
-        added_count = 0
-        for item in collected:
-            if item not in seen:
-                seen.add(item)
-                self.playlist.append(item)
-                added_count += 1
-
-        self.playlist = natsorted(self.playlist)
-        if current_file and current_file in self.playlist:
-            self.current_index = self.playlist.index(current_file)
-
-        self._rebuild_shuffle_order(keep_current=True)
         self._refresh_playlist_ui()
 
         if was_empty and self.playlist:
@@ -1547,7 +1468,7 @@ class LocalMediaPlayer(QMainWindow):
             self.shuffle_pos = 0
             self.load_media(start_idx, force=True)
         else:
-            self.show_osd(f"목록에 {added_count}개 추가됨 (총 {len(self.playlist)}개)")
+            self.show_osd(f"목록에 {added_count}개 추가됨 (총 {total_count}개)")
 
     def _refresh_playlist_ui(self) -> None:
         self.playlist_widget.clear()
@@ -1556,23 +1477,71 @@ class LocalMediaPlayer(QMainWindow):
         if 0 <= self.current_index < len(self.playlist):
             self.playlist_widget.setCurrentRow(self.current_index)
 
-    def _rebuild_shuffle_order(self, keep_current: bool = True) -> None:
-        n = len(self.playlist)
-        if n == 0:
-            self.shuffle_order = []
-            self.shuffle_pos = -1
+    def _reset_to_guide_state(self) -> None:
+        self.image_timer.stop()
+        self.player.stop()
+        self.image_view.clear_view()
+        if self.control_bar:
+            self.control_bar.hide()
+        self.is_image_paused = False
+        self.btn_play_pause.setText("재생")
+        if hasattr(self, "audio_ember_dot") and self.audio_ember_dot:
+            self.audio_ember_dot.set_active(False)
+        self.stack.setCurrentIndex(self.STACK_GUIDE)
+        win_suffix = f" #{self._win_num}" if self._win_num > 1 else ""
+        self.setWindowTitle(f"MediaPlayer{win_suffix}")
+        self.tray_icon.setToolTip("MediaPlayer - 대기 중")
+        self._force_layout_sync()
+
+    def remove_selected_playlist_items(self) -> None:
+        selected_rows = sorted({idx.row() for idx in self.playlist_widget.selectedIndexes()})
+        if not selected_rows:
+            row = self.playlist_widget.currentRow()
+            if 0 <= row < len(self.playlist):
+                selected_rows = [row]
+        if not selected_rows:
             return
 
-        indices = list(range(n))
-        if keep_current and (0 <= self.current_index < n):
-            indices.remove(self.current_index)
-            random.shuffle(indices)
-            self.shuffle_order = [self.current_index] + indices
-            self.shuffle_pos = 0
+        removed_count, current_removed = self.playlist_engine.remove_indices(selected_rows)
+        if removed_count == 0:
+            return
+
+        self._refresh_playlist_ui()
+
+        if not self.playlist:
+            self._reset_to_guide_state()
+            self.show_osd("재생목록이 비워졌습니다")
+        elif current_removed and 0 <= self.current_index < len(self.playlist):
+            self.load_media(self.current_index, force=True)
         else:
-            random.shuffle(indices)
-            self.shuffle_order = indices
-            self.shuffle_pos = 0
+            if 0 <= self.current_index < len(self.playlist):
+                self._sync_title_and_tray(os.path.basename(self.playlist[self.current_index]))
+            self.show_osd(f"재생목록에서 {removed_count}개 제거됨 (총 {len(self.playlist)}개)")
+
+    def clear_playlist(self) -> None:
+        if not self.playlist:
+            return
+        self.playlist_engine.clear()
+        self._refresh_playlist_ui()
+        self._reset_to_guide_state()
+        self.show_osd("재생목록 비움")
+
+    def move_playlist_item(self, delta: int) -> None:
+        row = self.playlist_widget.currentRow()
+        if not (0 <= row < len(self.playlist)):
+            return
+        new_idx = self.playlist_engine.move_item(row, delta)
+        if new_idx == row:
+            return
+        self._refresh_playlist_ui()
+        self.playlist_widget.setCurrentRow(new_idx)
+        if 0 <= self.current_index < len(self.playlist):
+            self._sync_title_and_tray(os.path.basename(self.playlist[self.current_index]))
+        direction_label = "위로" if delta < 0 else "아래로"
+        self.show_osd(f"항목 {direction_label} 이동 ({row + 1} → {new_idx + 1})")
+
+    def _rebuild_shuffle_order(self, keep_current: bool = True) -> None:
+        self.playlist_engine.rebuild_shuffle_order(keep_current=keep_current)
 
     def toggle_shuffle_mode(self) -> None:
         self.is_shuffle = not self.is_shuffle
@@ -1584,45 +1553,19 @@ class LocalMediaPlayer(QMainWindow):
         self.show_osd(f"재생 순서: {'랜덤 셔플' if self.is_shuffle else '순차 재생'} ({self._get_mode_short_label()})")
 
     def toggle_repeat_mode(self) -> None:
-        self.is_repeat_all = not self.is_repeat_all
+        new_mode = self.playlist_engine.cycle_repeat_mode()
         if 0 <= self.current_index < len(self.playlist):
             self._sync_title_and_tray(os.path.basename(self.playlist[self.current_index]))
         self._schedule_save_settings()
-        self.show_osd(f"반복 설정: {'전체 반복' if self.is_repeat_all else '한 번 재생 후 종료'} ({self._get_mode_short_label()})")
+        mode_desc = {
+            "none": "1회 재생 후 정지",
+            "all": "목록 전체 반복",
+            "one": "현재 항목 1곡 반복",
+        }.get(new_mode, new_mode)
+        self.show_osd(f"반복 설정: {mode_desc} ({self._get_mode_short_label()})")
 
     def _compute_next_index(self, forward: bool = True, manual: bool = False) -> int:
-        n = len(self.playlist)
-        if n == 0:
-            return -1
-
-        if self.is_shuffle:
-            if len(self.shuffle_order) != n:
-                self._rebuild_shuffle_order(keep_current=True)
-
-            if self.current_index in self.shuffle_order:
-                self.shuffle_pos = self.shuffle_order.index(self.current_index)
-            else:
-                self.shuffle_pos = 0
-
-            step = 1 if forward else -1
-            next_pos = self.shuffle_pos + step
-
-            if 0 <= next_pos < n:
-                self.shuffle_pos = next_pos
-                return self.shuffle_order[self.shuffle_pos]
-            if self.is_repeat_all or manual:
-                self._rebuild_shuffle_order(keep_current=False)
-                self.shuffle_pos = 0 if forward else (n - 1)
-                return self.shuffle_order[self.shuffle_pos]
-            return -1
-
-        step = 1 if forward else -1
-        next_idx = self.current_index + step
-        if 0 <= next_idx < n:
-            return next_idx
-        if self.is_repeat_all or manual:
-            return 0 if forward else (n - 1)
-        return -1
+        return self.playlist_engine.compute_next_index(forward=forward, manual=manual)
 
     def load_media(self, index: int, force: bool = False) -> None:
         if not (0 <= index < len(self.playlist)):
@@ -1651,14 +1594,28 @@ class LocalMediaPlayer(QMainWindow):
                 self.stack.setCurrentIndex(self.STACK_IMAGE)
                 self._force_layout_sync()
 
-            new_pixmap = load_auto_oriented_pixmap(target_path)
-            accepted = self.image_view.show_image(
-                new_pixmap, play_sound_callback=self.play_transition_sfx, force=force
-            )
-            if not accepted:
-                if not self.is_image_paused:
-                    self.image_timer.start(self.image_slideshow_interval)
-                return
+            is_animated_gif = False
+            if ext == ".gif":
+                reader = QImageReader(target_path)
+                if reader.supportsAnimation() and reader.imageCount() != 1:
+                    is_animated_gif = True
+
+            if is_animated_gif:
+                accepted = self.image_view.show_movie(
+                    target_path, play_sound_callback=self.play_transition_sfx
+                )
+                if not accepted:
+                    return
+                self.is_image_paused = False
+            else:
+                new_pixmap = load_auto_oriented_pixmap(target_path)
+                accepted = self.image_view.show_image(
+                    new_pixmap, play_sound_callback=self.play_transition_sfx, force=force
+                )
+                if not accepted:
+                    if not self.is_image_paused:
+                        self.image_timer.start(self.image_slideshow_interval)
+                    return
 
             self.current_index = index
             if self.is_shuffle and self.current_index in self.shuffle_order:
@@ -1667,7 +1624,7 @@ class LocalMediaPlayer(QMainWindow):
             self.playlist_widget.setCurrentRow(self.current_index)
             self._sync_title_and_tray(base_name)
 
-            if not self.is_image_paused:
+            if not is_animated_gif and not self.is_image_paused:
                 self.image_timer.start(self.image_slideshow_interval)
             self.show_osd(f"[{index + 1}/{len(self.playlist)}] {base_name}")
 
@@ -1734,6 +1691,11 @@ class LocalMediaPlayer(QMainWindow):
                     self.audio_ember_dot.set_active(True)
                 self.show_osd("재생")
         elif self.stack.currentIndex() == self.STACK_IMAGE:
+            if getattr(self.image_view, "is_movie_active", False):
+                self.is_image_paused = not self.is_image_paused
+                self.image_view.set_movie_paused(self.is_image_paused)
+                self.show_osd("GIF 일시정지" if self.is_image_paused else "GIF 재생")
+                return
             sec_str = self._get_interval_sec_str()
             if self.is_image_paused:
                 self.is_image_paused = False
@@ -1892,6 +1854,9 @@ class LocalMediaPlayer(QMainWindow):
             self.prev_media(force=True)
         elif key == Qt.Key.Key_Tab:
             self._toggle_playlist_panel()
+        elif key == Qt.Key.Key_Delete:
+            if self.playlist_panel and self.playlist_panel.isVisible():
+                self.remove_selected_playlist_items()
         elif key == Qt.Key.Key_Escape:
             if any(inp and inp.isVisible() for inp in (self.jump_input, self.interval_input)):
                 self._hide_all_input_popups()
@@ -1916,8 +1881,13 @@ class LocalMediaPlayer(QMainWindow):
         if not self._ui_initialized:
             return super().eventFilter(source, event)
 
-        if source is self.playlist_panel and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
-            self._sync_playlist_toggle_button()
+        if source is self.playlist_panel:
+            if event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
+                self._sync_playlist_toggle_button()
+            elif event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Delete:
+                if self.playlist_panel.isVisible():
+                    self.remove_selected_playlist_items()
+                    return True
 
         active_inputs = [inp for inp in (self.jump_input, self.interval_input) if inp is not None]
         if source in active_inputs and event.type() == QEvent.Type.KeyPress:
@@ -1963,11 +1933,11 @@ class LocalMediaPlayer(QMainWindow):
                 return True
 
             if event.button() == Qt.MouseButton.LeftButton:
-                for panel in self._all_managed_panels():
-                    if panel and panel.isVisible() and panel.mode == "right":
-                        if panel.start_panel_interaction(global_pos):
-                            self._active_interacting_panel = panel
-                            return True
+                panel = self.playlist_panel
+                if panel and panel.isVisible() and panel.mode == "right":
+                    if panel.start_panel_interaction(global_pos):
+                        self._active_interacting_panel = panel
+                        return True
 
                 if top_win is self and not self.isFullScreen():
                     edges = self._detect_resize_edges(global_pos)
@@ -2092,6 +2062,8 @@ class LocalMediaPlayer(QMainWindow):
             self.image_timer.stop()
         if hasattr(self, "player") and self.player:
             self.player.stop()
+        if hasattr(self, "image_view") and self.image_view:
+            self.image_view.clear_view()
 
         for w in (
             self.osd_window,
