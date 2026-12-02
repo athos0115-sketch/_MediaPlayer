@@ -48,6 +48,7 @@ DEFAULT_SETTINGS = {
     "is_muted": False,
     "playback_rate": 1.0,
     "custom_seek_sec": 89,
+    "seek_step_mode": "seek_3",
     "transition_mode": 4,
     "image_slideshow_interval": 5000,
     "is_shuffle": False,
@@ -58,6 +59,8 @@ DEFAULT_SETTINGS = {
         "playlist": {"mode": "right", "dock_width": 320, "bottom_height": 600},
     },
 }
+
+SEEK_STEP_MODES = ("seek_3", "seek_10", "seek_custom")
 
 
 def get_base_dir() -> str:
@@ -325,6 +328,8 @@ def load_app_settings(file_path: str) -> dict:
         merged["repeat_mode"] = "all"
     if merged.get("repeat_mode") not in ("none", "all", "one"):
         merged["repeat_mode"] = "none"
+    if merged.get("seek_step_mode") not in SEEK_STEP_MODES:
+        merged["seek_step_mode"] = "seek_3"
     merged["is_repeat_all"] = merged["repeat_mode"] == "all"
     return merged
 

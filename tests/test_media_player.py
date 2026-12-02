@@ -16,11 +16,15 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from PyQt6.QtCore import QPoint, QRect, QSize, Qt
-from PyQt6.QtGui import QColor, QImage, QImageReader, QPixmap
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import QEvent, QPoint, QRect, QSize, Qt
+from PyQt6.QtGui import QColor, QImage, QImageReader, QKeyEvent, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication, QComboBox, QDialog, QLineEdit, QPlainTextEdit, QSpinBox,
+    QTextEdit
+)
 
 import main as mp
+import player_window
 import playlist_engine
 import storage
 import theme
@@ -170,6 +174,35 @@ class TestMediaPlayerStorageAndIsolation(unittest.TestCase):
         resolved = storage.resolve_asset_path("transition.wav")
         self.assertTrue(os.path.isfile(resolved))
         self.assertEqual(os.path.basename(resolved), "transition.wav")
+
+    def test_seek_step_modes_default_fallback_and_no_knob_remnants(self):
+        self.assertEqual(
+            storage.SEEK_STEP_MODES,
+            ("seek_3", "seek_10", "seek_custom"),
+        )
+        self.assertEqual(storage.DEFAULT_SETTINGS["seek_step_mode"], "seek_3")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            s_path = os.path.join(tmpdir, "settings.json")
+            for invalid in ("volume", "dynamic", "unknown_mode"):
+                storage.safe_save_json(s_path, {"seek_step_mode": invalid})
+                loaded = storage.load_app_settings(s_path)
+                self.assertEqual(loaded["seek_step_mode"], "seek_3")
+
+            storage.safe_save_json(s_path, {"seek_step_mode": "seek_custom"})
+            loaded_valid = storage.load_app_settings(s_path)
+            self.assertEqual(loaded_valid["seek_step_mode"], "seek_custom")
+
+        forbidden_tokens = (
+            "F13", "F14", "F15", "KNOB_MODES", "knob_mode",
+            "KNOB_DYNAMIC_SEEK_CONFIG", "btn_knob_mode",
+            "cycle_knob_mode", "handle_knob_rotation",
+        )
+        for fname in ("storage.py", "player_window.py"):
+            fpath = os.path.join(PROJECT_ROOT, fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                content = f.read()
+            for tok in forbidden_tokens:
+                self.assertNotIn(tok, content, msg=f"Removed knob symbol {tok} still in {fname}")
 
     def test_load_app_settings_legacy_repeat_migration_and_resize_helpers(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -850,6 +883,294 @@ class TestLocalMediaPlayerOffscreen(unittest.TestCase):
                 self.assertEqual(p1.playlist, [])
                 self.assertEqual(p1.stack.currentIndex(), p1.STACK_GUIDE)
                 self.assertFalse(p1.image_view.is_movie_active)
+            finally:
+                self._dispose_player(p1)
+                mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
+
+    def test_seek_step_cycle_button_shortcut_osd_and_persistence(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_settings = mp.LocalMediaPlayer.SHARED_SETTINGS
+            mp.LocalMediaPlayer.SHARED_SETTINGS = copy.deepcopy(storage.DEFAULT_SETTINGS)
+            settings_path = os.path.join(tmpdir, "settings.json")
+            p1 = mp.LocalMediaPlayer()
+            p1.settings_file = settings_path
+            p2 = None
+            try:
+                self.assertEqual(p1.seek_step_mode, "seek_3")
+                self.assertEqual(p1.btn_seek_step.text(), "⏱3s")
+
+                shortcuts = {
+                    sc.key().toString(): sc
+                    for sc in p1.findChildren(QShortcut)
+                }
+                self.assertIn("N", shortcuts)
+
+                expected_cycle = [
+                    ("seek_10", "⏱10s", "[⏱ 탐색 단위: 10초]"),
+                    ("seek_custom", "🎯89s", "[🎯 사용자 지정: 89초]"),
+                    ("seek_3", "⏱3s", "[⏱ 탐색 단위: 3초]"),
+                ]
+                with patch.object(QApplication, "activeModalWidget", return_value=None), \
+                     patch.object(QApplication, "focusWidget", return_value=p1):
+                    for idx, (mode, btn_txt, osd_txt) in enumerate(expected_cycle):
+                        if idx % 2 == 0:
+                            p1.btn_seek_step.click()
+                        else:
+                            shortcuts["N"].activated.emit()
+                            QApplication.processEvents()
+                        self.assertEqual(p1.seek_step_mode, mode)
+                        self.assertEqual(p1.btn_seek_step.text(), btn_txt)
+                        self.assertEqual(p1.osd_label.text(), osd_txt)
+
+                # seek_custom 상태에서 custom_seek_sec 변경 시 버튼 텍스트 갱신
+                p1.cycle_seek_step_mode()  # seek_10
+                p1.cycle_seek_step_mode()  # seek_custom
+                self.assertEqual(p1.seek_step_mode, "seek_custom")
+                p1.open_jump_popup()
+                p1.jump_input.setText("25")
+                p1._execute_custom_jump()
+                self.assertEqual(p1.btn_seek_step.text(), "🎯25s")
+
+                p1._flush_settings_to_disk()
+                saved = storage.load_app_settings(settings_path)
+                self.assertEqual(saved["seek_step_mode"], "seek_custom")
+
+                mp.LocalMediaPlayer.SHARED_SETTINGS = saved
+                p2 = mp.LocalMediaPlayer()
+                p2.settings_file = settings_path
+                self.assertEqual(p2.seek_step_mode, "seek_custom")
+                self.assertEqual(p2.btn_seek_step.text(), "🎯25s")
+            finally:
+                if p2 is not None:
+                    self._dispose_player(p2)
+                self._dispose_player(p1)
+                mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
+
+    def test_arrow_keys_seek_step_modes_ctrl_and_image_navigation(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_settings = mp.LocalMediaPlayer.SHARED_SETTINGS
+            mp.LocalMediaPlayer.SHARED_SETTINGS = copy.deepcopy(storage.DEFAULT_SETTINGS)
+            p1 = mp.LocalMediaPlayer()
+            p1.settings_file = os.path.join(tmpdir, "settings.json")
+            try:
+                p1.stack.setCurrentIndex(p1.STACK_VIDEO)
+                with patch.object(QApplication, "activeModalWidget", return_value=None), \
+                     patch.object(QApplication, "focusWidget", return_value=p1):
+                    # 1. Left / Right under seek_3, seek_10, seek_custom
+                    for mode, delta_ms in (
+                        ("seek_3", 3000),
+                        ("seek_10", 10000),
+                        ("seek_custom", 89000),
+                    ):
+                        p1.seek_step_mode = mode
+                        with patch.object(p1.player, "position", return_value=100000), \
+                             patch.object(p1.player, "duration", return_value=300000), \
+                             patch.object(p1.player, "setPosition") as mock_pos:
+                            p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
+                            p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier))
+                        self.assertEqual(
+                            [c.args[0] for c in mock_pos.call_args_list],
+                            [100000 + delta_ms, 100000 - delta_ms],
+                        )
+
+                    # 2. Ctrl + Left / Right (±10s fixed)
+                    p1.seek_step_mode = "seek_3"
+                    with patch.object(p1.player, "position", return_value=100000), \
+                         patch.object(p1.player, "duration", return_value=300000), \
+                         patch.object(p1.player, "setPosition") as mock_ctrl_pos:
+                        p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ControlModifier))
+                        p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.ControlModifier))
+                    self.assertEqual(
+                        [c.args[0] for c in mock_ctrl_pos.call_args_list],
+                        [110000, 90000],
+                    )
+
+                    # 3. STACK_IMAGE prev / next navigation
+                    img1 = os.path.join(tmpdir, "01.png")
+                    img2 = os.path.join(tmpdir, "02.png")
+                    for img_p in (img1, img2):
+                        im = QImage(32, 32, QImage.Format.Format_ARGB32)
+                        im.fill(QColor(theme.TOKENS["--filament-orange"]))
+                        im.save(img_p, "PNG")
+                    p1._append_paths_to_playlist([img1, img2])
+                    self.assertEqual(p1.stack.currentIndex(), p1.STACK_IMAGE)
+                    self.assertEqual(p1.current_index, 0)
+
+                    for mode in ("seek_3", "seek_10", "seek_custom"):
+                        p1.seek_step_mode = mode
+                        p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.NoModifier))
+                        self.assertEqual(p1.current_index, 1)
+                        p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.NoModifier))
+                        self.assertEqual(p1.current_index, 0)
+            finally:
+                self._dispose_player(p1)
+                mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
+
+    def test_shift_arrow_dynamic_seek_tiers_reversal_idle_and_image(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_settings = mp.LocalMediaPlayer.SHARED_SETTINGS
+            mp.LocalMediaPlayer.SHARED_SETTINGS = copy.deepcopy(storage.DEFAULT_SETTINGS)
+            p1 = mp.LocalMediaPlayer()
+            p1.settings_file = os.path.join(tmpdir, "settings.json")
+            try:
+                p1.stack.setCurrentIndex(p1.STACK_VIDEO)
+                pos_calls = []
+
+                with patch.object(p1.player, "position", return_value=200000), \
+                     patch.object(p1.player, "duration", return_value=600000), \
+                     patch.object(p1.player, "setPosition", side_effect=pos_calls.append):
+                    # 1단 (0.0s .. <3.0s): 1초
+                    t0 = 1000.0
+                    p1.seek_dynamic(1, now_ms=t0)
+                    self.assertEqual(pos_calls[-1], 201000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] +1초 (0.0s)")
+
+                    # 500ms 간격(<600ms) 연타 유지 -> 2.5s 시점 여전히 1단
+                    for offset in (500.0, 1000.0, 1500.0, 2000.0, 2500.0):
+                        p1.seek_dynamic(1, now_ms=t0 + offset)
+                    self.assertEqual(pos_calls[-1], 201000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] +1초 (2.5s)")
+
+                    # 2단 (3.0s .. <6.0s): 3초 (3.4s)
+                    p1.seek_dynamic(1, now_ms=t0 + 3000.0)
+                    p1.seek_dynamic(1, now_ms=t0 + 3400.0)
+                    self.assertEqual(pos_calls[-1], 203000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 2단] +3초 (3.4s)")
+
+                    # 3단 (6.0s .. <9.0s): 6초 (6.5s)
+                    for offset in (3900.0, 4400.0, 4900.0, 5400.0, 5900.0, 6200.0, 6500.0):
+                        p1.seek_dynamic(1, now_ms=t0 + offset)
+                    self.assertEqual(pos_calls[-1], 206000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 3단] +6초 (6.5s)")
+
+                    # 4단 (>=9.0s): 10초 (9.2s)
+                    for offset in (7000.0, 7500.0, 8000.0, 8500.0, 9000.0, 9200.0):
+                        p1.seek_dynamic(1, now_ms=t0 + offset)
+                    self.assertEqual(pos_calls[-1], 210000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 4단] +10초 (9.2s)")
+
+                    # 역방향 급브레이크 (<600ms 내에서도 0.0s / 1단 -1초 리셋)
+                    p1.seek_dynamic(-1, now_ms=t0 + 9350.0)
+                    self.assertEqual(pos_calls[-1], 199000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] -1초 (0.0s)")
+
+                    # 400ms 후 같은 방향(-1): 0.4s -> 1단 유지
+                    p1.seek_dynamic(-1, now_ms=t0 + 9750.0)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] -1초 (0.4s)")
+
+                    # idle_reset_ms (600ms) 이상 휴지기 -> 0.0s / 1단 리셋
+                    p1.seek_dynamic(-1, now_ms=t0 + 10350.0)
+                    self.assertEqual(pos_calls[-1], 199000)
+                    self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] -1초 (0.0s)")
+
+                    # min_repeat_interval_ms > 0 쿨다운 스킵 및 역방향 즉시 허용 검증
+                    with patch.dict(player_window.DYNAMIC_SEEK_CONFIG, {"min_repeat_interval_ms": 100}):
+                        p1._dyn_start_ms = None
+                        p1._dyn_last_tick_ms = None
+                        p1._dyn_last_dir = 0
+
+                        before_count = len(pos_calls)
+                        p1.seek_dynamic(1, now_ms=20000.0)
+                        self.assertEqual(len(pos_calls), before_count + 1)
+                        self.assertEqual(pos_calls[-1], 201000)
+
+                        # dt=50ms < 100ms: 동일 방향 스킵 (위치 이동 없음, _dyn_last_tick_ms 유지)
+                        p1.seek_dynamic(1, now_ms=20050.0)
+                        self.assertEqual(len(pos_calls), before_count + 1)
+                        self.assertEqual(p1._dyn_last_tick_ms, 20000.0)
+
+                        # dt=100ms >= 100ms: 동일 방향 허용
+                        p1.seek_dynamic(1, now_ms=20100.0)
+                        self.assertEqual(len(pos_calls), before_count + 2)
+                        self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] +1초 (0.1s)")
+
+                        # dt=20ms < 100ms라도 역방향은 쿨다운 없이 즉시 리셋 수행
+                        p1.seek_dynamic(-1, now_ms=20120.0)
+                        self.assertEqual(len(pos_calls), before_count + 3)
+                        self.assertEqual(pos_calls[-1], 199000)
+                        self.assertEqual(p1.osd_label.text(), "[⚡ 가속 탐색 1단] -1초 (0.0s)")
+
+                # keyPressEvent(ShiftModifier) + STACK_AUDIO 검증
+                p1.stack.setCurrentIndex(p1.STACK_AUDIO)
+                with patch.object(QApplication, "activeModalWidget", return_value=None), \
+                     patch.object(QApplication, "focusWidget", return_value=p1), \
+                     patch.object(p1, "seek_dynamic") as mock_dyn:
+                    p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier))
+                    p1.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier))
+                self.assertEqual([c.args[0] for c in mock_dyn.call_args_list], [1, -1])
+
+                p1._dyn_start_ms = None
+                p1._dyn_last_tick_ms = None
+                p1._dyn_last_dir = 0
+                with patch.object(p1.player, "position", return_value=50000), \
+                     patch.object(p1.player, "duration", return_value=300000), \
+                     patch.object(p1.player, "setPosition") as mock_audio_pos:
+                    p1.seek_dynamic(1, now_ms=9000.0)
+                mock_audio_pos.assert_called_once_with(51000)
+
+                # STACK_IMAGE prev / next navigation on seek_dynamic
+                img1 = os.path.join(tmpdir, "d1.png")
+                img2 = os.path.join(tmpdir, "d2.png")
+                for img_p in (img1, img2):
+                    im = QImage(32, 32, QImage.Format.Format_ARGB32)
+                    im.fill(QColor(theme.TOKENS["--filament-orange"]))
+                    im.save(img_p, "PNG")
+                p1._append_paths_to_playlist([img1, img2])
+                self.assertEqual(p1.stack.currentIndex(), p1.STACK_IMAGE)
+                self.assertEqual(p1.current_index, 0)
+                p1.seek_dynamic(1)
+                self.assertEqual(p1.current_index, 1)
+                p1.seek_dynamic(-1)
+                self.assertEqual(p1.current_index, 0)
+            finally:
+                self._dispose_player(p1)
+                mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings
+
+    def test_input_focus_blocks_n_shortcut(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            prev_settings = mp.LocalMediaPlayer.SHARED_SETTINGS
+            mp.LocalMediaPlayer.SHARED_SETTINGS = copy.deepcopy(storage.DEFAULT_SETTINGS)
+            p1 = mp.LocalMediaPlayer()
+            p1.settings_file = os.path.join(tmpdir, "settings.json")
+            try:
+                shortcuts = {
+                    sc.key().toString(): sc
+                    for sc in p1.findChildren(QShortcut)
+                }
+                self.assertIn("N", shortcuts)
+                for removed_key in ("F13", "F14", "F15"):
+                    self.assertNotIn(removed_key, shortcuts)
+
+                # 다양한 입력 위젯 & 모달 다이얼로그 가드 확인
+                line_edit = QLineEdit(p1)
+                text_edit = QTextEdit(p1)
+                plain_edit = QPlainTextEdit(p1)
+                combo = QComboBox(p1)
+                spin = QSpinBox(p1)
+                modal = QDialog(p1)
+                for w in (p1.jump_input, line_edit, text_edit, plain_edit, combo, spin):
+                    with patch.object(QApplication, "activeModalWidget", return_value=None), \
+                         patch.object(QApplication, "focusWidget", return_value=w):
+                        self.assertTrue(p1._is_input_focused())
+
+                with patch.object(QApplication, "activeModalWidget", return_value=modal), \
+                     patch.object(QApplication, "focusWidget", return_value=None):
+                    self.assertTrue(p1._is_input_focused())
+
+                # jump_input 포커스 시 N 단축키 차단
+                self.assertEqual(p1.seek_step_mode, "seek_3")
+                with patch.object(QApplication, "activeModalWidget", return_value=None), \
+                     patch.object(QApplication, "focusWidget", return_value=p1.jump_input):
+                    shortcuts["N"].activated.emit()
+                    QApplication.processEvents()
+                    self.assertEqual(p1.seek_step_mode, "seek_3")
+
+                # 일반 상태에서는 N 단축키 정상 전달
+                with patch.object(QApplication, "activeModalWidget", return_value=None), \
+                     patch.object(QApplication, "focusWidget", return_value=p1):
+                    shortcuts["N"].activated.emit()
+                    QApplication.processEvents()
+                    self.assertEqual(p1.seek_step_mode, "seek_10")
             finally:
                 self._dispose_player(p1)
                 mp.LocalMediaPlayer.SHARED_SETTINGS = prev_settings

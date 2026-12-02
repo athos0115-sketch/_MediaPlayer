@@ -2,21 +2,22 @@
 
 import os
 import sys
+import time
 
 from PyQt6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, QUrl
 from PyQt6.QtGui import QAction, QCursor, QImageReader, QKeySequence, QShortcut
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer, QSoundEffect
 from PyQt6.QtMultimediaWidgets import QVideoWidget
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
-    QPushButton, QSizePolicy, QSlider, QStackedWidget, QStyle,
-    QSystemTrayIcon, QVBoxLayout, QWidget
+    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QFileDialog,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+    QMainWindow, QMenu, QPlainTextEdit, QPushButton, QSizePolicy, QSlider,
+    QStackedWidget, QStyle, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget
 )
 
 from playlist_engine import PlaylistEngine, REPEAT_MODES
 from storage import (
-    AUDIO_EXTS, HAS_WIN32, HAS_WINREG, IMAGE_EXTS, VIDEO_EXTS,
+    AUDIO_EXTS, HAS_WIN32, HAS_WINREG, IMAGE_EXTS, SEEK_STEP_MODES, VIDEO_EXTS,
     build_multi_size_qicon, compute_magnetic_snap, compute_resized_rect,
     cursor_shape_for_edges, detect_rect_resize_edges,
     ensure_default_transition_sound, format_ms_to_time, get_data_root_dir,
@@ -32,6 +33,18 @@ from win32_utils import (
     is_cursor_over_hwnds, remove_startup_auto_play, set_startup_auto_play,
     set_window_topmost
 )
+
+
+DYNAMIC_SEEK_CONFIG = {
+    "idle_reset_ms": 600,
+    "min_repeat_interval_ms": 0,
+    "stages": (
+        {"stage": 1, "stage_duration_ms": 3000, "step_sec": 1},
+        {"stage": 2, "stage_duration_ms": 3000, "step_sec": 3},
+        {"stage": 3, "stage_duration_ms": 3000, "step_sec": 6},
+        {"stage": 4, "stage_duration_ms": None, "step_sec": 10},
+    ),
+}
 
 
 class LocalMediaPlayer(QMainWindow):
@@ -94,6 +107,11 @@ class LocalMediaPlayer(QMainWindow):
 
         self.is_slider_dragging = False
         self.custom_seek_sec = cfg.get("custom_seek_sec", 89)
+        init_seek_mode = cfg.get("seek_step_mode", "seek_3")
+        self.seek_step_mode = init_seek_mode if init_seek_mode in SEEK_STEP_MODES else "seek_3"
+        self._dyn_last_tick_ms: float | None = None
+        self._dyn_last_dir: int = 0
+        self._dyn_start_ms: float | None = None
         self.playback_rate = float(cfg.get("playback_rate", 1.0))
         init_repeat_mode = cfg.get("repeat_mode")
         if init_repeat_mode not in REPEAT_MODES:
@@ -212,6 +230,7 @@ class LocalMediaPlayer(QMainWindow):
         self.image_view.transition_mode = int(cfg.get("transition_mode", 4))
         self.btn_speed.setText(f"{self.playback_rate:.2f}x")
         self.btn_seek_unit.setText(f"{self._get_custom_seek_str()}s")
+        self._sync_seek_step_button()
         self._sync_volume_controls()
         self._update_always_on_top_button()
         self._sync_playlist_toggle_button(force=True)
@@ -238,6 +257,7 @@ class LocalMediaPlayer(QMainWindow):
             "is_muted": saved_muted,
             "playback_rate": self.playback_rate,
             "custom_seek_sec": self.custom_seek_sec,
+            "seek_step_mode": self.seek_step_mode,
             "transition_mode": self.image_view.transition_mode,
             "image_slideshow_interval": self.image_slideshow_interval,
             "is_shuffle": self.is_shuffle,
@@ -315,7 +335,12 @@ class LocalMediaPlayer(QMainWindow):
         self.show_osd("항상 위 고정 켜짐 (T)" if self.is_always_on_top else "항상 위 고정 해제됨")
 
     def _is_input_focused(self) -> bool:
-        return isinstance(QApplication.focusWidget(), QLineEdit)
+        if QApplication.activeModalWidget() is not None:
+            return True
+        return isinstance(
+            QApplication.focusWidget(),
+            (QLineEdit, QTextEdit, QPlainTextEdit, QComboBox, QAbstractSpinBox),
+        )
 
     def _bind_non_conflicting_shortcut(self, key_str: str, callback) -> QShortcut:
         sc = QShortcut(QKeySequence(key_str), self)
@@ -385,6 +410,7 @@ class LocalMediaPlayer(QMainWindow):
         self._bind_non_conflicting_shortcut("]", lambda: self.next_media(force=True))
         self._bind_non_conflicting_shortcut("Ctrl+Shift+Up", lambda: self.move_playlist_item(-1))
         self._bind_non_conflicting_shortcut("Ctrl+Shift+Down", lambda: self.move_playlist_item(1))
+        self._bind_non_conflicting_shortcut("N", self.cycle_seek_step_mode)
 
     def _init_media_core(self) -> None:
         self.player = QMediaPlayer(self)
@@ -536,8 +562,8 @@ class LocalMediaPlayer(QMainWindow):
         shortcut_grid.setVerticalSpacing(8)
         shortcuts = [
             ("Space", "재생 / 일시정지"),
-            ("← / →", "3초 탐색 · 이미지 넘김"),
-            ("Shift + ← / →", "사용자 지정 초 탐색 (G)"),
+            ("← / →", "탐색 (N 전환) · 이미지 넘김"),
+            ("Shift + ← / →", "가속 다이내믹 탐색 (1→10초)"),
             ("1 / 2 / 3 / 4", "이미지 전환 프리셋"),
             ("I", "슬라이드쇼 간격 설정"),
             ("Tab", "재생목록 패널 토글"),
@@ -598,7 +624,7 @@ class LocalMediaPlayer(QMainWindow):
         card_layout.addWidget(self.audio_title_label)
 
         self.audio_meta_label = QLabel(
-            f"[Space] 일시정지/재생   |   [← / →] 3초 탐색   |   [Shift + ← / →] {self._get_custom_seek_str()}초 탐색",
+            "[Space] 일시정지/재생   |   [← / →] 탐색(N 전환)   |   [Shift + ← / →] 가속 탐색",
             self.audio_card,
         )
         self.audio_meta_label.setProperty("role", "secondary")
@@ -782,8 +808,14 @@ class LocalMediaPlayer(QMainWindow):
         self.btn_seek_unit = QPushButton(f"{self._get_custom_seek_str()}s", self.cb_container)
         self.btn_seek_unit.setProperty("role", "cb-btn")
         self.btn_seek_unit.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
-        self.btn_seek_unit.setToolTip("Shift+방향키 점프 단위 설정 (G)")
+        self.btn_seek_unit.setToolTip("사용자 지정 탐색 단위 설정 (G)")
         self.btn_seek_unit.clicked.connect(self.open_jump_popup)
+
+        self.btn_seek_step = QPushButton("⏱3s", self.cb_container)
+        self.btn_seek_step.setProperty("role", "cb-btn")
+        self.btn_seek_step.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.btn_seek_step.setToolTip("탐색 단위 순환 전환 (N)")
+        self.btn_seek_step.clicked.connect(self.cycle_seek_step_mode)
 
         self.btn_new_win = QPushButton("새 창", self.cb_container)
         self.btn_new_win.setProperty("role", "cb-btn")
@@ -821,6 +853,7 @@ class LocalMediaPlayer(QMainWindow):
         cb_layout.addWidget(self._create_toolbar_separator())
         cb_layout.addWidget(self.btn_speed)
         cb_layout.addWidget(self.btn_seek_unit)
+        cb_layout.addWidget(self.btn_seek_step)
 
         cb_layout.addWidget(self._create_toolbar_separator())
         cb_layout.addWidget(self.btn_new_win)
@@ -988,7 +1021,7 @@ class LocalMediaPlayer(QMainWindow):
 
         min_w = min(240, max(120, vw - 12))
         bar_w = max(0, min(vw, min(max(min_w, vw - 24), 1040)))
-        compact = bar_w < 680
+        compact = bar_w < 820
         self.volume_slider.setVisible(not compact)
         self.btn_new_win.setText("창+" if compact else "새 창")
         self.btn_always_on_top.setText("고정" if compact else "항상 위")
@@ -1138,18 +1171,27 @@ class LocalMediaPlayer(QMainWindow):
         act_next.triggered.connect(lambda: self.next_media(force=True))
 
         sec_str = self._get_custom_seek_str()
-        custom_ms = int(self.custom_seek_sec * 1000)
+        step_ms, step_prefix = self._get_current_seek_step_ms()
+        step_sec_f = step_ms / 1000.0
+        step_str = str(int(step_sec_f)) if step_sec_f.is_integer() else f"{step_sec_f:.1f}"
 
-        seek_menu = menu.addMenu(f"정밀 탐색 및 배속 ({self.playback_rate:.2f}x · {sec_str}초)")
+        seek_menu = menu.addMenu(f"정밀 탐색 및 배속 ({self.playback_rate:.2f}x · {step_str}초)")
         self._style_popup_menu(seek_menu)
-        seek_menu.addAction("3초 뒤로 (이전 이미지)\t←", lambda: self.seek_relative(-3000))
-        seek_menu.addAction("3초 앞으로 (다음 이미지)\t→", lambda: self.seek_relative(3000))
+        seek_menu.addAction(
+            f"{step_str}초 뒤로 (이전 이미지)\t←",
+            lambda: self.seek_relative(-step_ms, label_prefix=step_prefix),
+        )
+        seek_menu.addAction(
+            f"{step_str}초 앞으로 (다음 이미지)\t→",
+            lambda: self.seek_relative(step_ms, label_prefix=step_prefix),
+        )
         seek_menu.addAction("10초 뒤로\tCtrl+←", lambda: self.seek_relative(-10000))
         seek_menu.addAction("10초 앞으로\tCtrl+→", lambda: self.seek_relative(10000))
+        seek_menu.addAction("가속 뒤로 탐색\tShift+←", lambda: self.seek_dynamic(-1))
+        seek_menu.addAction("가속 앞으로 탐색\tShift+→", lambda: self.seek_dynamic(1))
         seek_menu.addSeparator()
-        seek_menu.addAction(f"[{sec_str}초] 탐색 단위 설정...\tG", self.open_jump_popup)
-        seek_menu.addAction(f"{sec_str}초 뒤로\tShift+←", lambda: self.seek_relative(-custom_ms, f"[{sec_str}초 이동]"))
-        seek_menu.addAction(f"{sec_str}초 앞으로\tShift+→", lambda: self.seek_relative(custom_ms, f"[{sec_str}초 이동]"))
+        seek_menu.addAction(f"탐색 단위 순환 전환 ({step_str}초)\tN", self.cycle_seek_step_mode)
+        seek_menu.addAction(f"[{sec_str}초] 사용자 지정 단위 설정...\tG", self.open_jump_popup)
         seek_menu.addSeparator()
         for rate in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0):
             act_rate = QAction(f"{rate:.2f}x 배속", seek_menu, checkable=True)
@@ -1397,12 +1439,13 @@ class LocalMediaPlayer(QMainWindow):
             sec_str = self._get_custom_seek_str()
             if self.btn_seek_unit:
                 self.btn_seek_unit.setText(f"{sec_str}s")
+            self._sync_seek_step_button()
             if hasattr(self, "audio_meta_label") and self.audio_meta_label:
                 self.audio_meta_label.setText(
-                    f"[Space] 일시정지/재생   |   [← / →] 3초 탐색   |   [Shift + ← / →] {sec_str}초 탐색"
+                    "[Space] 일시정지/재생   |   [← / →] 탐색(N 전환)   |   [Shift + ← / →] 가속 탐색"
                 )
             self._schedule_save_settings()
-            self.show_osd(f"탐색 단위 설정 완료: {sec_str}초 (Shift + ← / → 로 이동)")
+            self.show_osd(f"사용자 지정 탐색 단위 설정: {sec_str}초")
         except ValueError:
             self.jump_input.setProperty("state", "error")
             repolish(self.jump_input)
@@ -1640,7 +1683,7 @@ class LocalMediaPlayer(QMainWindow):
             if ext in AUDIO_EXTS:
                 self.audio_title_label.setText(base_name)
                 self.audio_meta_label.setText(
-                    f"[Space] 일시정지/재생   |   [← / →] 3초 탐색   |   [Shift + ← / →] {self._get_custom_seek_str()}초 탐색"
+                    "[Space] 일시정지/재생   |   [← / →] 탐색(N 전환)   |   [Shift + ← / →] 가속 탐색"
                 )
                 self.audio_ember_dot.set_active(True)
                 self.stack.setCurrentIndex(self.STACK_AUDIO)
@@ -1706,22 +1749,111 @@ class LocalMediaPlayer(QMainWindow):
                 self.image_timer.stop()
                 self.show_osd("이미지 자동넘김 일시정지")
 
-    def seek_relative(self, offset_ms: int, label_prefix: str = "") -> None:
+    def seek_relative(self, offset_ms: int, label_prefix: str = "", show_osd: bool = True) -> None:
         if self.stack.currentIndex() in (self.STACK_VIDEO, self.STACK_AUDIO):
             duration = self.player.duration()
             new_pos = max(0, self.player.position() + offset_ms)
             if duration > 0:
                 new_pos = min(duration, new_pos)
             self.player.setPosition(new_pos)
-            offset_sec_f = offset_ms / 1000.0
-            offset_str = str(int(offset_sec_f)) if offset_sec_f.is_integer() else f"{offset_sec_f:.1f}"
-            sign = "+" if offset_ms >= 0 else ""
-            prefix_str = f"{label_prefix} " if label_prefix else ""
-            self.show_osd(
-                f"{prefix_str}{sign}{offset_str}초 ({format_ms_to_time(new_pos)} / {format_ms_to_time(duration)})"
-            )
+            if show_osd:
+                offset_sec_f = offset_ms / 1000.0
+                offset_str = str(int(offset_sec_f)) if offset_sec_f.is_integer() else f"{offset_sec_f:.1f}"
+                sign = "+" if offset_ms >= 0 else ""
+                prefix_str = f"{label_prefix} " if label_prefix else ""
+                self.show_osd(
+                    f"{prefix_str}{sign}{offset_str}초 ({format_ms_to_time(new_pos)} / {format_ms_to_time(duration)})"
+                )
         elif self.stack.currentIndex() == self.STACK_IMAGE:
             if offset_ms > 0:
+                self.next_media(force=True)
+            else:
+                self.prev_media(force=True)
+
+    def _sync_seek_step_button(self) -> None:
+        if not hasattr(self, "btn_seek_step") or self.btn_seek_step is None:
+            return
+        label_map = {
+            "seek_3": "⏱3s",
+            "seek_10": "⏱10s",
+            "seek_custom": f"🎯{self._get_custom_seek_str()}s",
+        }
+        self.btn_seek_step.setText(label_map.get(self.seek_step_mode, "⏱3s"))
+
+    def cycle_seek_step_mode(self) -> str:
+        """방향키 탐색 단위를 3단계(3초 / 10초 / 사용자 지정) 순환 전환한다."""
+        cur_idx = SEEK_STEP_MODES.index(self.seek_step_mode) if self.seek_step_mode in SEEK_STEP_MODES else 0
+        self.seek_step_mode = SEEK_STEP_MODES[(cur_idx + 1) % len(SEEK_STEP_MODES)]
+        self._sync_seek_step_button()
+        self._schedule_save_settings()
+
+        osd_map = {
+            "seek_3": "[⏱ 탐색 단위: 3초]",
+            "seek_10": "[⏱ 탐색 단위: 10초]",
+            "seek_custom": f"[🎯 사용자 지정: {self._get_custom_seek_str()}초]",
+        }
+        self.show_osd(osd_map.get(self.seek_step_mode, "[⏱ 탐색 단위: 3초]"))
+        return self.seek_step_mode
+
+    def _get_current_seek_step_ms(self) -> tuple[int, str]:
+        """현재 탐색 단위 모드에 해당하는 오프셋(ms)과 OSD 접두어를 반환한다."""
+        if self.seek_step_mode == "seek_10":
+            return (10000, "")
+        if self.seek_step_mode == "seek_custom":
+            return (int(round(self.custom_seek_sec * 1000)), f"[{self._get_custom_seek_str()}초 이동]")
+        return (3000, "")
+
+    def _compute_dynamic_seek_step(
+        self, direction: int, now_ms: float | None = None
+    ) -> tuple[int, float, float] | None:
+        """연타 지속 시간과 방향 전환을 반영해 4단계 기어시프트 탐색 보폭을 계산한다."""
+        direction = -1 if direction < 0 else 1
+        now_ms = time.monotonic() * 1000.0 if now_ms is None else float(now_ms)
+        dt_ms = None if self._dyn_last_tick_ms is None else max(0.0, now_ms - self._dyn_last_tick_ms)
+        idle_reset_ms = float(DYNAMIC_SEEK_CONFIG["idle_reset_ms"])
+        min_interval_ms = float(DYNAMIC_SEEK_CONFIG["min_repeat_interval_ms"])
+
+        is_opposite = self._dyn_last_dir != 0 and direction != self._dyn_last_dir
+        if is_opposite or self._dyn_start_ms is None or dt_ms is None or dt_ms >= idle_reset_ms:
+            self._dyn_start_ms = now_ms
+            self._dyn_last_tick_ms = now_ms
+            self._dyn_last_dir = direction
+            elapsed_ms = 0.0
+        else:
+            if min_interval_ms > 0 and dt_ms < min_interval_ms:
+                return None
+            self._dyn_last_tick_ms = now_ms
+            self._dyn_last_dir = direction
+            elapsed_ms = max(0.0, now_ms - self._dyn_start_ms)
+
+        acc_ms = 0.0
+        stages = DYNAMIC_SEEK_CONFIG["stages"]
+        selected = stages[-1]
+        for stage in stages:
+            dur = stage["stage_duration_ms"]
+            if dur is None or elapsed_ms < acc_ms + float(dur):
+                selected = stage
+                break
+            acc_ms += float(dur)
+
+        return (int(selected["stage"]), float(selected["step_sec"]), elapsed_ms)
+
+    def seek_dynamic(self, direction: int, now_ms: float | None = None) -> None:
+        """Shift + 좌우 방향키 누름 유지 시간에 따라 4단계 가속 다이내믹 탐색을 수행한다."""
+        direction = -1 if direction < 0 else 1
+        cur_stack = self.stack.currentIndex()
+        if cur_stack in (self.STACK_VIDEO, self.STACK_AUDIO):
+            result = self._compute_dynamic_seek_step(direction, now_ms=now_ms)
+            if result is None:
+                return
+            stage_num, step_sec, elapsed_ms = result
+            self.seek_relative(direction * int(round(step_sec * 1000)), show_osd=False)
+            sign = "+" if direction > 0 else "-"
+            step_val = float(step_sec)
+            step_str = str(int(step_val)) if step_val.is_integer() else f"{step_val:.1f}"
+            self.show_osd(f"[⚡ 가속 탐색 {stage_num}단] {sign}{step_str}초 ({elapsed_ms / 1000.0:.1f}s)")
+        elif cur_stack == self.STACK_IMAGE:
+            if direction > 0:
                 self.next_media(force=True)
             else:
                 self.prev_media(force=True)
@@ -1806,23 +1938,23 @@ class LocalMediaPlayer(QMainWindow):
 
         if key == Qt.Key.Key_Right:
             if modifiers & Qt.KeyboardModifier.ShiftModifier:
-                custom_ms = int(self.custom_seek_sec * 1000)
-                self.seek_relative(custom_ms, label_prefix=f"[{self._get_custom_seek_str()}초 이동]")
+                self.seek_dynamic(1)
             elif modifiers & Qt.KeyboardModifier.ControlModifier:
                 self.seek_relative(10000)
             else:
-                self.seek_relative(3000)
+                step_ms, prefix = self._get_current_seek_step_ms()
+                self.seek_relative(step_ms, label_prefix=prefix)
             event.accept()
             return
 
         if key == Qt.Key.Key_Left:
             if modifiers & Qt.KeyboardModifier.ShiftModifier:
-                custom_ms = int(self.custom_seek_sec * 1000)
-                self.seek_relative(-custom_ms, label_prefix=f"[{self._get_custom_seek_str()}초 이동]")
+                self.seek_dynamic(-1)
             elif modifiers & Qt.KeyboardModifier.ControlModifier:
                 self.seek_relative(-10000)
             else:
-                self.seek_relative(-3000)
+                step_ms, prefix = self._get_current_seek_step_ms()
+                self.seek_relative(-step_ms, label_prefix=prefix)
             event.accept()
             return
 
